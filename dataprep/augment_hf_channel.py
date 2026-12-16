@@ -19,6 +19,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import butter, filtfilt, hilbert
 
+from model.features import detect_tone_freq
 from paths import DATA_ROOT
 
 
@@ -95,6 +96,51 @@ def add_qrm(audio: np.ndarray, sr: int, rng: np.random.Generator,
     return audio + amplitude * tone * keying
 
 
+def add_qrn_impulses(audio: np.ndarray, sr: int, rng: np.random.Generator,
+                     n_impulses: int | None = None,
+                     amp_range: tuple[float, float] = (0.3, 1.5)) -> np.ndarray:
+    """Inject short broadband static/lightning crashes (QRN) typical of 40m/80m HF."""
+    out = audio.copy()
+    n_samples = len(out)
+    if n_samples < 32:
+        return out
+    if n_impulses is None:
+        duration_s = n_samples / sr
+        n_impulses = max(1, int(rng.poisson(max(0.5, duration_s * 0.8))))
+    for _ in range(n_impulses):
+        dur_s = rng.uniform(0.002, 0.018)
+        burst_len = min(n_samples, max(4, int(dur_s * sr)))
+        start = int(rng.integers(0, max(1, n_samples - burst_len + 1)))
+        decay = np.exp(-np.linspace(0.0, 4.0, burst_len))
+        burst = rng.normal(0.0, 1.0, burst_len) * decay
+        burst *= rng.uniform(*amp_range) / (np.max(np.abs(burst)) + 1e-12)
+        out[start: start + burst_len] += burst
+    return out
+
+
+def apply_cw_rx_filter(audio: np.ndarray, sr: int, rng: np.random.Generator,
+                       center_hz: float | None = None,
+                       bw_hz: float | None = None) -> np.ndarray:
+    """Simulate a narrowband HF CW receiver bandpass filter (250-800 Hz).
+
+    Applied after noise/QRM so the noise spectrum peaks around the CW pitch and
+    keying edges exhibit realistic crystal/DSP filter ringing.
+    """
+    if len(audio) < 32:
+        return audio
+    if center_hz is None:
+        center_hz = detect_tone_freq(audio, sr)
+    if bw_hz is None:
+        bw_hz = float(rng.uniform(250.0, 800.0))
+    nyq = sr / 2.0
+    lo = max(50.0, center_hz - bw_hz / 2.0) / nyq
+    hi = min(nyq * 0.95, center_hz + bw_hz / 2.0) / nyq
+    if lo >= hi:
+        return audio
+    b, a = butter(4, [lo, hi], btype="band")
+    return filtfilt(b, a, audio)
+
+
 def augment_clip(audio: np.ndarray, sr: int, rng: np.random.Generator,
                  snr_range: tuple[float, float]) -> tuple[np.ndarray, float]:
     out = audio.copy()
@@ -104,8 +150,12 @@ def augment_clip(audio: np.ndarray, sr: int, rng: np.random.Generator,
         out = apply_fading(out, sr, rng)
     if rng.random() < 0.5:
         out = add_qrm(out, sr, rng)
+    if rng.random() < 0.4:
+        out = add_qrn_impulses(out, sr, rng)
     snr_db = rng.uniform(*snr_range)
     out = add_noise(out, sr, snr_db, rng)
+    if rng.random() < 0.6:
+        out = apply_cw_rx_filter(out, sr, rng)
     peak = np.max(np.abs(out)) + 1e-12
     if peak > 1.0:
         out = out / peak

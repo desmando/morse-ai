@@ -23,7 +23,7 @@ from model.ctc import (  # noqa: F401 - re-exported for callers importing from m
     edit_distance,
     wer,
 )
-from model.features import MODEL_SAMPLE_RATE, N_FREQ_BINS, extract_features, resample_to_model_rate
+from model.features import MODEL_SAMPLE_RATE, N_FREQ_BINS, extract_features, resample_to_model_rate, spec_augment
 from model.vocab import Vocab
 from paths import DATA_ROOT
 
@@ -56,9 +56,10 @@ def split_rows_by_source(rows: list[dict], val_fraction: float, seed: int = 0):
 
 
 class MorseClipDataset(Dataset):
-    def __init__(self, rows: list[dict], vocab: Vocab):
+    def __init__(self, rows: list[dict], vocab: Vocab, *, use_spec_augment: bool = False):
         self.vocab = vocab
         self.rows = rows
+        self.use_spec_augment = use_spec_augment
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -72,6 +73,8 @@ class MorseClipDataset(Dataset):
             audio = audio.mean(axis=1)
         audio = resample_to_model_rate(audio, sr)
         features = extract_features(audio, MODEL_SAMPLE_RATE)  # (T, F)
+        if self.use_spec_augment:
+            features = spec_augment(features)
         target = self.vocab.encode(row["label"])
         return torch.from_numpy(features), torch.tensor(target, dtype=torch.long)
 
@@ -94,7 +97,7 @@ def collate_batch(batch):
 class CWDecoder(nn.Module):
     def __init__(self, n_freq_bins: int = N_FREQ_BINS, vocab_size: int = 48,
                  cnn_channels: int = 32, lstm_hidden: int = 128, lstm_layers: int = 2,
-                 cnn_groups: int = 8):
+                 cnn_groups: int = 8, dropout: float = 0.0):
         super().__init__()
         # GroupNorm instead of BatchNorm2d: no running stats to drift at low LR
         # and unaffected by zero-padding in variable-length batches.
@@ -117,7 +120,9 @@ class CWDecoder(nn.Module):
             num_layers=lstm_layers,
             batch_first=True,
             bidirectional=True,
+            dropout=dropout if lstm_layers > 1 else 0.0,
         )
+        self.head_dropout = nn.Dropout(dropout)
         self.fc = nn.Linear(lstm_hidden * 2, vocab_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -127,7 +132,7 @@ class CWDecoder(nn.Module):
         b, c, t, f = x.shape
         x = x.permute(0, 2, 1, 3).reshape(b, t, c * f)  # (batch, T, C*F')
         x, _ = self.lstm(x)
-        logits = self.fc(x)  # (batch, T, vocab_size)
+        logits = self.fc(self.head_dropout(x))  # (batch, T, vocab_size)
         return logits.log_softmax(dim=-1)
 
     @classmethod

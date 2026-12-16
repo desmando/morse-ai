@@ -96,7 +96,10 @@ class StreamDecoder:
                  window_seconds: float = 8.0, stride_seconds: float = 4.0,
                  lm=None, lm_weight: float = 0.3, beam_width: int = 20, top_k: int = 15,
                  silence_flush_seconds: float = 0.0, silence_threshold_db: float = -45.0,
-                 adaptive_silence_margin_db: float | None = None):
+                 adaptive_silence_margin_db: float | None = None,
+                 tone_hz: float | None = None, tone_lock_bw_hz: float = 150.0,
+                 min_tone_snr_db: float | None = None, lm_beta: float = 0.0,
+                 lexicon: set[str] | None = None, lexicon_bonus: float = 0.0):
         self.model = model
         self.vocab = vocab
         self.torch_device = torch_device
@@ -107,14 +110,21 @@ class StreamDecoder:
         self.stride_seconds = stride_seconds
         self.lm = lm
         self.lm_weight = lm_weight
+        self.lm_beta = lm_beta
         self.beam_width = beam_width
         self.top_k = top_k
+        self.tone_hz = tone_hz
+        self.tone_lock_bw_hz = tone_lock_bw_hz
+        self.min_tone_snr_db = min_tone_snr_db
+        self.lexicon = lexicon
+        self.lexicon_bonus = lexicon_bonus
         self.silence_flush_samples = int(max(0.0, silence_flush_seconds) * sr)
         self.silence_threshold_db = silence_threshold_db
         self.adaptive_silence_margin_db = adaptive_silence_margin_db
         self._min_flush_samples = int(0.5 * sr)
         self._has_signal_in_buf = False
         self._trailing_silence_samples = 0
+        self._prefix_tail = ""
         self.buf = np.zeros(0, dtype=np.float32)
         self.stream_pos_samples = 0
         self.is_first = True
@@ -162,8 +172,14 @@ class StreamDecoder:
                 lm=self.lm, lm_weight=self.lm_weight,
                 beam_width=self.beam_width, top_k=self.top_k,
                 return_tone_freq=True,
+                tone_hz=self.tone_hz, tone_lock_bw_hz=self.tone_lock_bw_hz,
+                min_tone_snr_db=self.min_tone_snr_db, lm_beta=self.lm_beta,
+                initial_prefix=self._prefix_tail,
+                lexicon=self.lexicon, lexicon_bonus=self.lexicon_bonus,
             )
             self.last_tone_hz = tone_hz
+            if text:
+                self._prefix_tail = (self._prefix_tail + text)[-16:]
             pieces.append(text)
             self.is_first = False
             self.buf = self.buf[self.stride_samples:]
@@ -195,6 +211,8 @@ class StreamDecoder:
             self.buf, window_abs_start, core_start, core_end,
             self.model, self.vocab, self.torch_device, self.sr,
             lm=None, return_tone_freq=True,
+            tone_hz=self.tone_hz, tone_lock_bw_hz=self.tone_lock_bw_hz,
+            min_tone_snr_db=self.min_tone_snr_db,
         )
         self.last_tone_hz = tone_hz
         return text
@@ -213,8 +231,14 @@ class StreamDecoder:
             lm=self.lm, lm_weight=self.lm_weight,
             beam_width=self.beam_width, top_k=self.top_k,
             return_tone_freq=True,
+            tone_hz=self.tone_hz, tone_lock_bw_hz=self.tone_lock_bw_hz,
+            min_tone_snr_db=self.min_tone_snr_db, lm_beta=self.lm_beta,
+            initial_prefix=self._prefix_tail,
+            lexicon=self.lexicon, lexicon_bonus=self.lexicon_bonus,
         )
         self.last_tone_hz = tone_hz
+        if text:
+            self._prefix_tail = (self._prefix_tail + text)[-16:]
         self.buf = np.zeros(0, dtype=np.float32)
         return text
 
@@ -308,10 +332,20 @@ def main():
                         help="fixed RMS threshold in dBFS for --silence-flush (ignored if --silence-margin-db is set)")
     parser.add_argument("--silence-margin-db", type=float, default=None,
                         help="adaptive noise-floor margin in dB for --silence-flush (e.g. 6.0 for noisy HF bands)")
+    parser.add_argument("--tone-hz", type=float, default=None,
+                        help="lock tone detection around your radio's CW pitch (e.g. 650 Hz)")
+    parser.add_argument("--tone-lock-bw", type=float, default=150.0,
+                        help="half-bandwidth (+/- Hz) around --tone-hz to search for the CW tone")
+    parser.add_argument("--min-tone-snr-db", type=float, default=None,
+                        help="skip decoding quiet/static windows whose tone SNR is below this dB (e.g. 6.0)")
     parser.add_argument("--torch-device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--lm", default=None, metavar="PATH",
                         help="path to ham_char_lm.json to enable beam search + LM decoding")
     parser.add_argument("--lm-weight", type=float, default=0.3)
+    parser.add_argument("--lm-beta", type=float, default=0.0,
+                        help="per-character insertion bonus to counter negative LM log-prob deletion bias")
+    parser.add_argument("--lexicon-bonus", type=float, default=0.0,
+                        help="word-boundary bonus for valid CW prosigns/sections/active FCC callsigns")
     parser.add_argument("--beam-width", type=int, default=20)
     parser.add_argument("--list-devices", action="store_true")
     args = parser.parse_args()
@@ -331,6 +365,12 @@ def main():
         from lm.ngram_lm import CharNgramLM
         lm = CharNgramLM.load(args.lm)
 
+    lexicon = None
+    if args.lexicon_bonus > 0.0:
+        from inference.fcc_uls import load_active_callsigns
+        from lm.ngram_lm import build_cw_lexicon
+        lexicon = build_cw_lexicon(load_active_callsigns())
+
     decoder = StreamDecoder(
         model, vocab, args.torch_device, MODEL_SAMPLE_RATE,
         window_seconds=args.window_seconds, stride_seconds=args.stride_seconds,
@@ -338,6 +378,9 @@ def main():
         silence_flush_seconds=args.silence_flush,
         silence_threshold_db=args.silence_threshold_db,
         adaptive_silence_margin_db=args.silence_margin_db,
+        tone_hz=args.tone_hz, tone_lock_bw_hz=args.tone_lock_bw,
+        min_tone_snr_db=args.min_tone_snr_db, lm_beta=args.lm_beta,
+        lexicon=lexicon, lexicon_bonus=args.lexicon_bonus,
     )
 
     if args.audio_file:

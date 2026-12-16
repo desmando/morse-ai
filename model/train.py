@@ -124,7 +124,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--weight-decay", type=float, default=1e-5, help="Adam weight decay (0 to disable)")
+    parser.add_argument("--weight-decay", type=float, default=1e-5, help="weight decay (0 to disable)")
+    parser.add_argument("--optimizer", default="adamw", choices=["adamw", "adam"],
+                        help="optimizer type (adamw uses decoupled weight decay)")
+    parser.add_argument("--dropout", type=float, default=0.0,
+                        help="dropout on BiLSTM/output head during training (e.g. 0.15)")
+    parser.add_argument("--spec-augment", action="store_true",
+                        help="apply random time/frequency SpecAugment masking to training spectrograms")
     parser.add_argument("--warmup-steps", type=int, default=1000, help="linear LR warmup steps (0 to disable)")
     parser.add_argument("--grad-clip", type=float, default=5.0, help="max gradient norm (0 to disable)")
     parser.add_argument("--lr-decay-factor", type=float, default=0.5, help="plateau LR multiplier (0 to disable)")
@@ -156,7 +162,7 @@ def main():
     vocab = Vocab.from_file(args.vocab)
     rows = load_manifest_rows(args.manifest)
     train_rows, val_rows = split_rows_by_source(rows, 0 if args.dry_run else args.val_fraction, args.seed)
-    dataset = MorseClipDataset(train_rows, vocab)
+    dataset = MorseClipDataset(train_rows, vocab, use_spec_augment=args.spec_augment)
     print(f"dataset: {len(dataset)} train clips, {len(val_rows)} held-out val clips, "
           f"vocab size {len(vocab)} (incl. blank)")
 
@@ -170,8 +176,9 @@ def main():
         if val_rows else None
     )
 
-    model = CWDecoder(vocab_size=len(vocab)).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    model = CWDecoder(vocab_size=len(vocab), dropout=args.dropout).to(device)
+    opt_cls = torch.optim.AdamW if args.optimizer == "adamw" else torch.optim.Adam
+    optimizer = opt_cls(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     ctc_loss = torch.nn.CTCLoss(blank=0, zero_infinity=True)
 
     def lr_lambda(step):

@@ -35,12 +35,28 @@ def _log_sum_exp(a: float, b: float) -> float:
     return b + math.log1p(math.exp(a - b))
 
 
+def _token_lexicon_bonus(text: str, lexicon: set[str] | None, lexicon_bonus: float) -> float:
+    """Score the trailing completed token of `text` against an optional CW/callsign lexicon."""
+    if not lexicon or lexicon_bonus <= 0.0:
+        return 0.0
+    token = text.rsplit(" ", 1)[-1].strip()
+    if len(token) >= 2 and token in lexicon:
+        return lexicon_bonus
+    return 0.0
+
+
 def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
                     lm_weight: float = 0.3, beam_width: int = 20,
-                    top_k: int = 15) -> str:
-    """CTC prefix beam search with optional ham-domain character LM rescoring.
+                    top_k: int = 15, *, lm_beta: float = 0.0,
+                    initial_prefix: str = "",
+                    lexicon: set[str] | None = None,
+                    lexicon_bonus: float = 0.0) -> str:
+    """CTC prefix beam search with optional ham-domain LM, insertion bonus, and lexicon boost.
 
     log_probs: (T, vocab_size) for ONE sequence (not batched).
+    lm_beta: per-emitted-character bonus to counteract negative LM log-prob deletion bias.
+    initial_prefix: trailing context carried from the previous sliding window for LM scoring.
+    lexicon: optional set of valid CW tokens/active FCC callsigns rewarded at word boundaries.
     """
     neg_inf = float("-inf")
     lp = _to_numpy(log_probs).astype(np.float32, copy=False)
@@ -59,6 +75,7 @@ def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
         for prefix, (log_Pb, log_Pnb) in beams.items():
             log_P = _log_sum_exp(log_Pb, log_Pnb)
             last = prefix[-1] if prefix else None
+            full_prefix = (initial_prefix + prefix) if initial_prefix else prefix
 
             # Blank extension keeps the prefix unchanged.
             cur_entry = new_beams.setdefault(prefix, [neg_inf, neg_inf])
@@ -69,7 +86,9 @@ def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
                 if not char:
                     continue
                 lp_char = float(lp_t[c])
-                lm_score = lm.log_prob(prefix, char) * lm_weight if lm is not None else 0.0
+                lm_score = (lm.log_prob(full_prefix, char) * lm_weight + lm_beta) if lm is not None else 0.0
+                if char == " " and lexicon and lexicon_bonus > 0.0:
+                    lm_score += _token_lexicon_bonus(full_prefix, lexicon, lexicon_bonus)
 
                 if char == last:
                     # Non-blank path stays on current prefix (CTC repeat collapse).
@@ -88,7 +107,15 @@ def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
             key=lambda kv: -_log_sum_exp(kv[1][0], kv[1][1]),
         )[:beam_width])
 
-    best = max(beams.items(), key=lambda kv: _log_sum_exp(kv[1][0], kv[1][1]))
+    def _final_score(kv: tuple[str, list[float]]) -> float:
+        prefix, (log_Pb, log_Pnb) = kv
+        score = _log_sum_exp(log_Pb, log_Pnb)
+        if lexicon and lexicon_bonus > 0.0 and prefix and not prefix.endswith(" "):
+            full_prefix = (initial_prefix + prefix) if initial_prefix else prefix
+            score += _token_lexicon_bonus(full_prefix, lexicon, lexicon_bonus)
+        return score
+
+    best = max(beams.items(), key=_final_score)
     return best[0]
 
 
@@ -181,7 +208,6 @@ def _run_inference(model, features: np.ndarray, device: str) -> np.ndarray:
     if hasattr(model, "predict_log_probs"):
         return _to_numpy(model.predict_log_probs(features[np.newaxis, :, :]))[0]
 
-    # PyTorch nn.Module or legacy callable expecting a batched torch.Tensor.
     import torch
 
     with torch.no_grad():
@@ -193,20 +219,39 @@ def _run_inference(model, features: np.ndarray, device: str) -> np.ndarray:
 def decode_window_core(window_audio, window_abs_start: float, core_start: float, core_end: float,
                         model, vocab: Vocab, device: str, sr: int,
                         lm=None, lm_weight: float = 0.3, beam_width: int = 20,
-                        top_k: int = 15, *, return_tone_freq: bool = False):
-    """Decode one audio window and keep only characters in [core_start, core_end)."""
+                        top_k: int = 15, *, return_tone_freq: bool = False,
+                        tone_hz: float | None = None, tone_lock_bw_hz: float = 150.0,
+                        min_tone_snr_db: float | None = None,
+                        lm_beta: float = 0.0, initial_prefix: str = "",
+                        lexicon: set[str] | None = None, lexicon_bonus: float = 0.0):
+    """Decode one audio window and keep only characters in [core_start, core_end).
+
+    When `min_tone_snr_db` is set and the detected tone does not exceed the
+    surrounding passband noise floor by that many dB, returns "" without
+    running the acoustic model (preventing phantom static hallucinations).
+    """
     hop_seconds = HOP_SAMPLES / sr
-    features, tone_freq = extract_features(window_audio, sr, return_tone_freq=True)
+    features, detected_tone, tone_snr_db = extract_features(
+        window_audio, sr, tone_hz=tone_hz, tone_lock_bw_hz=tone_lock_bw_hz,
+        return_tone_freq=True, return_tone_snr=True,
+    )
+    if min_tone_snr_db is not None and tone_snr_db < min_tone_snr_db:
+        return ("", detected_tone) if return_tone_freq else ""
+
     log_probs_np = _run_inference(model, features, device)  # (T, vocab_size)
 
-    if lm is not None:
-        text = ctc_beam_decode(log_probs_np, vocab, lm=lm,
-                                lm_weight=lm_weight, beam_width=beam_width, top_k=top_k)
+    if lm is not None or (lexicon and lexicon_bonus > 0.0):
+        text = ctc_beam_decode(
+            log_probs_np, vocab, lm=lm,
+            lm_weight=lm_weight, beam_width=beam_width, top_k=top_k,
+            lm_beta=lm_beta, initial_prefix=initial_prefix,
+            lexicon=lexicon, lexicon_bonus=lexicon_bonus,
+        )
         if not text:
-            return ("", tone_freq) if return_tone_freq else ""
+            return ("", detected_tone) if return_tone_freq else ""
         target_indices = [vocab.char_to_idx[c] for c in text if c in vocab.char_to_idx]
         if not target_indices:
-            return ("", tone_freq) if return_tone_freq else ""
+            return ("", detected_tone) if return_tone_freq else ""
         spans = ctc_forced_align(log_probs_np, target_indices)
         chars_with_time = []
         char_idx = 0
@@ -224,14 +269,17 @@ def decode_window_core(window_audio, window_abs_start: float, core_start: float,
     decoded = "".join(ch for ch, t in chars_with_time
                       if core_start <= window_abs_start + t < core_end)
     if return_tone_freq:
-        return decoded, tone_freq
+        return decoded, detected_tone
     return decoded
 
 
 def decode_stream(audio, sr: int, model, vocab: Vocab, device: str,
                    window_seconds: float = 8.0, stride_seconds: float = 4.0,
                    lm=None, lm_weight: float = 0.3, beam_width: int = 20,
-                   top_k: int = 15) -> str:
+                   top_k: int = 15, *, tone_hz: float | None = None,
+                   tone_lock_bw_hz: float = 150.0, min_tone_snr_db: float | None = None,
+                   lm_beta: float = 0.0, lexicon: set[str] | None = None,
+                   lexicon_bonus: float = 0.0) -> str:
     """Decode a continuous recording using overlapping windows with core-region stitching."""
     n_samples = len(audio)
     window_samples = int(window_seconds * sr)
@@ -239,7 +287,8 @@ def decode_stream(audio, sr: int, model, vocab: Vocab, device: str,
     guard_seconds = (window_seconds - stride_seconds) / 2
     total_seconds = n_samples / sr
 
-    pieces = []
+    pieces: list[str] = []
+    prefix_tail = ""
     window_start_sample = 0
     while window_start_sample < n_samples:
         window_end_sample = min(window_start_sample + window_samples, n_samples)
@@ -250,11 +299,17 @@ def decode_stream(audio, sr: int, model, vocab: Vocab, device: str,
         core_start = 0.0 if is_first else window_abs_start + guard_seconds
         core_end = total_seconds if is_last else window_abs_start + guard_seconds + stride_seconds
 
-        pieces.append(decode_window_core(
+        piece = decode_window_core(
             audio[window_start_sample:window_end_sample], window_abs_start,
             core_start, core_end, model, vocab, device, sr,
             lm=lm, lm_weight=lm_weight, beam_width=beam_width, top_k=top_k,
-        ))
+            tone_hz=tone_hz, tone_lock_bw_hz=tone_lock_bw_hz,
+            min_tone_snr_db=min_tone_snr_db, lm_beta=lm_beta,
+            initial_prefix=prefix_tail, lexicon=lexicon, lexicon_bonus=lexicon_bonus,
+        )
+        pieces.append(piece)
+        if piece:
+            prefix_tail = (prefix_tail + piece)[-16:]
 
         if is_last:
             break

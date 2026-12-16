@@ -61,10 +61,11 @@ def _toml_value(value: Any) -> str:
 def render_station_toml(values: dict[str, Any]) -> str:
     """Render a clean, commented station.toml file from station/model/hardware values."""
     station_keys = ["my_call", "mode", "my_class", "my_section", "my_name", "my_qth", "my_rst", "band"]
-    model_keys = ["checkpoint", "lm", "lm_weight", "beam_width"]
+    model_keys = ["checkpoint", "lm", "lm_weight", "lm_beta", "lexicon_bonus", "beam_width"]
     hw_keys = [
         "device", "serial_port", "key_line", "civ_address", "no_civ", "rigctld",
-        "tx_wpm", "tx_jitter", "silence_flush", "silence_margin_db", "live_preview",
+        "tx_wpm", "tx_jitter", "tone_hz", "tone_lock_bw", "min_tone_snr_db",
+        "silence_flush", "silence_margin_db", "live_preview",
     ]
 
     lines = [
@@ -166,6 +167,8 @@ class OperatingSession:
         self.manual_band: str | None = config.band.lower() if config.band else None
         self.last_freq_hz: int | None = None
         self.last_tone_hz: float | None = None
+        self.tone_lock_hz: float | None = None
+        self._tone_lock_callback = None
         self.last_rms_db: float | None = None
         self.last_suggestion: str = ""
         self.qso_count: int = count_qsos(config.adif_log)
@@ -518,10 +521,28 @@ class OperatingSession:
                     f"WPM: {self.current_wpm:.0f} | CI-V: {civ_state}]"
                 ]
 
+            if cmd == "/tone":
+                if not arg:
+                    cur = f"{self.tone_lock_hz:.0f} Hz" if self.tone_lock_hz is not None else "auto"
+                    return [f"[tone lock: {cur} (usage: /tone 650 | /tone auto)]"]
+                if arg.lower() == "auto":
+                    self.tone_lock_hz = None
+                    if self._tone_lock_callback:
+                        self._tone_lock_callback(None)
+                    return ["[tone lock disabled (auto 300-1500 Hz)]"]
+                try:
+                    hz = float(arg)
+                except ValueError:
+                    return ["[usage: /tone <Hz> | /tone auto]"]
+                self.tone_lock_hz = hz
+                if self._tone_lock_callback:
+                    self._tone_lock_callback(hz)
+                return [f"[tone lock set to {hz:.0f} Hz]"]
+
             if cmd == "/help":
                 return [
-                    "[commands: /band <20m|clear> | /wpm <n> | /mode <field-day|contact|ragchew> | "
-                    "/log | /clear | /stats | /civ | /help]",
+                    "[commands: /band <20m|clear> | /wpm <n> | /tone <hz|auto> | "
+                    "/mode <field-day|contact|ragchew> | /log | /clear | /stats | /civ | /help]",
                     "[hotkeys: F1=CQ F2=Exch F3=AGN F4=73 | F5/F6=WPM -/+ | Enter=send | "
                     "Esc=abort TX | Tab=switch pane | Ctrl+R=apply suggestion | Ctrl+L=log | Ctrl+X=clear | Ctrl+Q=quit]",
                 ]

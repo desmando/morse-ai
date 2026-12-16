@@ -31,16 +31,15 @@ SAMPLE_RATE = 8000
 
 
 def synthesize_line(text: str, wpm: float, tone_hz: float, sr: int = SAMPLE_RATE,
-                     farnsworth_wpm: float = None, ramp_s: float = 0.004,
-                     timing_jitter: float = 0.0, rng=None):
+                     farnsworth_wpm: float | None = None, ramp_s: float = 0.004,
+                     timing_jitter: float = 0.0, dash_weight: float = 3.0, rng=None):
     """Returns (audio, char_spans) where char_spans is [(char, start_s, end_s), ...]
     for every transmitted (non-space, mapped) character - exact, not approximate,
-    even with timing_jitter applied (each element's randomized duration is what
-    actually gets rendered, so spans always match the audio precisely)."""
+    even with timing_jitter or non-standard straight-key dash_weight applied."""
     rng = rng or random.Random()
     char_wpm = farnsworth_wpm if farnsworth_wpm else wpm
     dot_s = 1.2 / char_wpm
-    dash_s = 3 * dot_s
+    dash_s = dash_weight * dot_s
     intra_gap_s = dot_s
 
     dot_s_target = 1.2 / wpm
@@ -141,14 +140,18 @@ def main():
     parser.add_argument("--clip-seconds", type=float, default=4.0)
     parser.add_argument("--max-lines", type=int, default=0, help="0 = all lines in the text file")
     parser.add_argument("--timing-jitter", type=float, default=0.0,
-                         help="relative std-dev of random per-element timing variation (e.g. 0.08 = ~8%%), "
-                              "0 = perfectly metronomic. Real human keying isn't perfectly even.")
+                        help="relative std-dev of random per-element timing variation (e.g. 0.08 = ~8%%)")
+    parser.add_argument("--weight-range", default="3.0,3.0",
+                        help="dash-to-dot length ratio range (e.g. 2.6,3.5 for human straight-key fists)")
+    parser.add_argument("--farnsworth-prob", type=float, default=0.0,
+                        help="probability of synthesizing a line with Farnsworth spacing (faster chars, slower gaps)")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
     wpm_lo, wpm_hi = (float(x) for x in args.wpm_range.split(","))
     hz_lo, hz_hi = (float(x) for x in args.tone_hz_range.split(","))
+    weight_lo, weight_hi = (float(x) for x in args.weight_range.split(","))
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -163,8 +166,17 @@ def main():
         wpm = rng.uniform(wpm_lo, wpm_hi)
         tone_hz = rng.uniform(hz_lo, hz_hi)
         amp = rng.uniform(0.6, 1.0)
+        dash_weight = rng.uniform(weight_lo, weight_hi)
+        farnsworth_wpm = (
+            rng.uniform(max(wpm + 3.0, 18.0), max(wpm + 10.0, 28.0))
+            if (args.farnsworth_prob > 0 and rng.random() < args.farnsworth_prob)
+            else None
+        )
 
-        audio, char_spans = synthesize_line(line, wpm, tone_hz, timing_jitter=args.timing_jitter, rng=rng)
+        audio, char_spans = synthesize_line(
+            line, wpm, tone_hz, farnsworth_wpm=farnsworth_wpm,
+            timing_jitter=args.timing_jitter, dash_weight=dash_weight, rng=rng,
+        )
         audio = audio * amp
 
         for j, (clip_audio, label) in enumerate(slice_into_clips(audio, char_spans, SAMPLE_RATE, args.clip_seconds)):

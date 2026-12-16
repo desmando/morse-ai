@@ -17,6 +17,8 @@ my_rst = "599"
 checkpoint = "/path/to/decoder.onnx"   # supports .onnx or .pt (vocab is embedded)
 # lm = "/path/to/ham_char_lm.json"     # optional CTC beam search LM
 lm_weight = 0.3
+# lm_beta = 0.2                        # insertion bonus to counter LM deletion bias
+# lexicon_bonus = 1.0                  # boost valid CW prosigns/sections/FCC callsigns
 beam_width = 20
 
 [hardware]
@@ -28,6 +30,9 @@ civ_address = "0x94"                   # Icom IC-7300 default
 # rigctld = "127.0.0.1:4532"           # optional Hamlib rigctld for any radio brand
 tx_wpm = 20.0
 tx_jitter = 0.08
+# tone_hz = 650.0                      # lock tone detection to your rig's CW pitch (+/- tone_lock_bw)
+# tone_lock_bw = 150.0
+# min_tone_snr_db = 6.0                # skip decoding pure-static windows below 6 dB tone SNR
 # silence_flush = 1.2                  # optional early flush after 1.2s of silence
 # silence_margin_db = 6.0              # adaptive noise-floor margin (for noisy HF bands)
 # live_preview = true                  # show uncommitted trailing audio preview in TUI

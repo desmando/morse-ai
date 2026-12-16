@@ -501,9 +501,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="adaptive noise-floor margin in dB for --silence-flush (e.g. 6.0 for noisy HF bands)")
     parser.add_argument("--live-preview", action="store_true",
                         help="show fast uncommitted decode preview of the trailing audio buffer in the TUI")
+    parser.add_argument("--tone-hz", type=float, default=None,
+                        help="lock tone detection around your radio's CW pitch (e.g. 650 Hz)")
+    parser.add_argument("--tone-lock-bw", type=float, default=150.0,
+                        help="half-bandwidth (+/- Hz) around --tone-hz to search for the CW tone")
+    parser.add_argument("--min-tone-snr-db", type=float, default=None,
+                        help="skip decoding quiet/static windows below this tone SNR dB (e.g. 6.0)")
     parser.add_argument("--lm", default=None, metavar="PATH",
                         help="path to ham_char_lm.json for CTC beam search + LM decoding")
     parser.add_argument("--lm-weight", type=float, default=0.3)
+    parser.add_argument("--lm-beta", type=float, default=0.0,
+                        help="per-character insertion bonus to counter negative LM log-prob deletion bias")
+    parser.add_argument("--lexicon-bonus", type=float, default=0.0,
+                        help="word-boundary bonus for valid CW prosigns/sections/active FCC callsigns")
     parser.add_argument("--beam-width", type=int, default=20)
     parser.add_argument("--torch-device", default="cpu", choices=["cpu", "cuda"])
     return parser
@@ -621,6 +631,12 @@ def main():
         freq_reader = RigctldClient(host=rig_host, port=rig_port)
 
     session = OperatingSession(config, active_callsigns=active_callsigns, freq_reader=freq_reader)
+    session.tone_lock_hz = args.tone_hz
+
+    lexicon = None
+    if args.lexicon_bonus > 0.0:
+        from lm.ngram_lm import build_cw_lexicon
+        lexicon = build_cw_lexicon(active_callsigns)
 
     console = OperatingConsole(
         session=session,
@@ -655,7 +671,11 @@ def main():
             silence_flush_seconds=args.silence_flush,
             silence_threshold_db=args.silence_threshold_db,
             adaptive_silence_margin_db=args.silence_margin_db,
+            tone_hz=args.tone_hz, tone_lock_bw_hz=args.tone_lock_bw,
+            min_tone_snr_db=args.min_tone_snr_db, lm_beta=args.lm_beta,
+            lexicon=lexicon, lexicon_bonus=args.lexicon_bonus,
         )
+        session._tone_lock_callback = lambda hz: setattr(decoder, "tone_hz", hz)
         on_preview = console.set_preview if args.live_preview else None
         try:
             stream = (

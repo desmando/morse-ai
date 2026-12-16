@@ -130,6 +130,16 @@ morse-ai --fake-decode --mode contact \
 - **Edit protection**: incoming decodes never overwrite a response you have
   started editing; new suggestions appear in the hint bar and can be pulled in
   with `Ctrl+R`.
+- **Signal & decoding controls**:
+  - `--tone-hz 650 --tone-lock-bw 150` (or `/tone 650` live) locks tone tracking
+    around your radio's CW sidetone pitch so louder adjacent QRM cannot hijack
+    the crop window.
+  - `--min-tone-snr-db 6.0` suppresses phantom character hallucinations during
+    pure-static pauses.
+  - `--lm <ham_char_lm.json> --lm-weight 0.3 --lm-beta 0.2 --lexicon-bonus 1.0`
+    enables multi-order stupid-backoff LM beam search with cross-window prefix
+    carryover and word-boundary boosting for CW prosigns, ARRL sections, and
+    active FCC US callsigns.
 - **Low-latency silence flush & live preview**: pass `--silence-flush 1.2`
   (optionally with `--silence-margin-db 6.0` for adaptive noise-floor tracking
   on noisy HF bands) to flush buffered audio early on pauses, and `--live-preview`
