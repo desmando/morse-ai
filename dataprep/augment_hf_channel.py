@@ -41,7 +41,7 @@ def add_noise(audio: np.ndarray, sr: int, snr_db: float, rng: np.random.Generato
 
 
 def apply_fading(audio: np.ndarray, sr: int, rng: np.random.Generator,
-                  fade_rate_hz: float = None, depth: float = 0.7) -> np.ndarray:
+                  fade_rate_hz: float | None = None, depth: float = 0.7) -> np.ndarray:
     if fade_rate_hz is None:
         fade_rate_hz = rng.uniform(0.1, 2.0)
     nyq = sr / 2
@@ -54,8 +54,8 @@ def apply_fading(audio: np.ndarray, sr: int, rng: np.random.Generator,
 
 
 def apply_freq_drift(audio: np.ndarray, sr: int, rng: np.random.Generator,
-                      base_shift_hz: float = None, drift_amp_hz: float = None,
-                      drift_rate_hz: float = None) -> np.ndarray:
+                      base_shift_hz: float | None = None, drift_amp_hz: float | None = None,
+                      drift_rate_hz: float | None = None) -> np.ndarray:
     if base_shift_hz is None:
         base_shift_hz = rng.uniform(-30.0, 30.0)
     if drift_amp_hz is None:
@@ -72,8 +72,8 @@ def apply_freq_drift(audio: np.ndarray, sr: int, rng: np.random.Generator,
 
 
 def add_qrm(audio: np.ndarray, sr: int, rng: np.random.Generator,
-            amplitude: float = None, freq_hz: float = None,
-            element_seconds: float = None) -> np.ndarray:
+            amplitude: float | None = None, freq_hz: float | None = None,
+            element_seconds: float | None = None) -> np.ndarray:
     if amplitude is None:
         amplitude = rng.uniform(0.1, 0.5)
     if freq_hz is None:
@@ -96,7 +96,8 @@ def add_qrm(audio: np.ndarray, sr: int, rng: np.random.Generator,
     return audio + amplitude * tone * keying
 
 
-def augment_clip(audio: np.ndarray, sr: int, rng: np.random.Generator, snr_range) -> np.ndarray:
+def augment_clip(audio: np.ndarray, sr: int, rng: np.random.Generator,
+                 snr_range: tuple[float, float]) -> tuple[np.ndarray, float]:
     out = audio.copy()
     if rng.random() < 0.8:
         out = apply_freq_drift(out, sr, rng)

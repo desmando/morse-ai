@@ -19,6 +19,7 @@ from pathlib import Path
 
 import soundfile as sf
 
+from model.features import MODEL_SAMPLE_RATE, resample_to_model_rate
 from paths import DATA_ROOT
 
 
@@ -126,6 +127,8 @@ def main():
         audio, sr = sf.read(mp3_path)
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
+        audio = resample_to_model_rate(audio, sr)
+        sr = MODEL_SAMPLE_RATE
         text = clean_transcript(txt_path.read_text(encoding="utf-8", errors="replace"))
 
         out_dir = clips_dir / speed_dir

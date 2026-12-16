@@ -100,9 +100,16 @@ morse-ai --checkpoint /path/to/model.onnx \
     --mode ragchew --my-call W1ABC
 ```
 
-### Dry-run keying & testing without hardware
+### Dry-run keying, audio-file replay & testing without hardware
 
 ```bash
+# List available audio devices and serial ports
+morse-ai --list-devices --list-ports
+
+# Replay a recorded .wav/.mp3 file through the full live TUI (no radio needed)
+morse-ai --checkpoint /path/to/model.onnx --audio-file recording.wav --realtime-replay \
+    --my-call W1ABC --my-class 3A --my-section ENY
+
 # Dry-run CAT keying (logs key-down/up timestamps cleanly into the transcript pane)
 morse-ai --checkpoint /path/to/model.onnx --serial-port COM5 --cat-dry-run \
     --my-call W1ABC --my-class 3A --my-section ENY
@@ -115,18 +122,22 @@ morse-ai --fake-decode --mode contact \
 ## TUI controls & slash commands
 
 - **Live status bar**: shows operating mode, currently tracked station &
-  exchange, band/frequency, detected CW pitch in Hz, TX WPM, and QSO count.
+  exchange, band/frequency, live audio level (dBFS) & detected CW pitch in Hz,
+  TX WPM, and total QSO count (restored from your ADIF log on restart).
 - **Edit protection**: incoming decodes never overwrite a response you have
   started editing; new suggestions appear in the hint bar and can be pulled in
   with `Ctrl+R`.
+- **Low-latency silence flush**: pass `--silence-flush 1.2` (optional) to flush
+  buffered audio early after 1.2s of silence instead of waiting for a full 8s window.
 - **Hotkeys**:
+  - `F1` / `F2` / `F3` / `F4` — fill response with CQ / Exchange / AGN? / 73 macro (customizable under `[macros]` in `station.toml`)
+  - `F5` / `F6` — step TX speed down / up by `--tx-wpm-step`
   - `Enter` — transmit response (or execute slash command)
   - `Esc` — abort transmission in progress (forces key up)
   - `Tab` / `Shift+Tab` — cycle focus (including the scrollable transcript pane)
   - `Ctrl+R` — apply latest auto-suggestion into the response field
   - `Ctrl+L` — manually log the current QSO
   - `Ctrl+X` — clear the current QSO state
-  - `F5` / `F6` — step TX speed down / up by `--tx-wpm-step`
   - `Ctrl+Q` / `Ctrl+C` — quit
 - **Slash commands** (typed in the response box, never keyed over CW):
   - `/band 20m` (or `/band clear`) — set manual band for non-Icom rigs
@@ -134,6 +145,7 @@ morse-ai --fake-decode --mode contact \
   - `/mode field-day|contact|ragchew` — switch operating mode live
   - `/log` — log current QSO immediately
   - `/clear` — clear current QSO state
+  - `/stats` — show total QSOs, per-band unique counts, WPM, and CI-V state
   - `/civ` — re-enable / retry CI-V frequency polling
   - `/help` — show commands and hotkeys
 

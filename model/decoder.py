@@ -23,7 +23,7 @@ from model.ctc import (  # noqa: F401 - re-exported for callers importing from m
     edit_distance,
     wer,
 )
-from model.features import N_FREQ_BINS, extract_features
+from model.features import MODEL_SAMPLE_RATE, N_FREQ_BINS, extract_features, resample_to_model_rate
 from model.vocab import Vocab
 from paths import DATA_ROOT
 
@@ -70,7 +70,8 @@ class MorseClipDataset(Dataset):
         audio, sr = sf.read(DATA_ROOT / clip_path)
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
-        features = extract_features(audio, sr)  # (T, F)
+        audio = resample_to_model_rate(audio, sr)
+        features = extract_features(audio, MODEL_SAMPLE_RATE)  # (T, F)
         target = self.vocab.encode(row["label"])
         return torch.from_numpy(features), torch.tensor(target, dtype=torch.long)
 

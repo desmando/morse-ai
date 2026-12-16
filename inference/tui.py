@@ -1,13 +1,13 @@
 """Text-based live CW operating console (ARRL Field Day, normal contacts, ragchew).
 
 Top pane shows the scrollable decoded transcript; a status strip shows the
-active QSO, band/frequency, detected CW tone, WPM, and QSO count; the bottom
-pane is an editable response field that protects operator edits from being
-clobbered by incoming decodes.
+active QSO, band/frequency, audio level & CW pitch, WPM, and QSO count; the
+bottom pane is an editable response field that protects operator edits from
+being clobbered by incoming decodes.
 
-Supports both PyTorch (.pt) checkpoints and lightweight ONNX (.onnx) exports,
-optional TOML station configs (--config), and slash commands (/band, /wpm,
-/mode, /log, /clear, /civ, /help).
+Supports PyTorch (.pt) and ONNX (.onnx) models, live audio or recorded
+--audio-file replay, TOML station configs (--config), canned CW macros
+(F1-F4), and slash commands (/band, /wpm, /mode, /log, /clear, /stats, /civ, /help).
 """
 import argparse
 from collections import deque
@@ -29,6 +29,7 @@ from inference.fcc_uls import load_active_callsigns
 from inference.realtime_decode import (
     MODEL_SAMPLE_RATE,
     StreamDecoder,
+    iter_audio_file_stream,
     iter_decoded_stream,
     load_model,
     parse_device,
@@ -103,6 +104,13 @@ def format_serial_settings(settings: dict) -> str:
     return f"{settings['baudrate']} {settings['bytesize']}{settings['parity']}{stopbits_str}"
 
 
+def list_serial_ports_text() -> str:
+    ports = list(serial.tools.list_ports.comports())
+    if not ports:
+        return "No serial ports found."
+    return "\n".join(f"{p.device} - {p.description}" for p in ports)
+
+
 class OperatingConsole:
     """Thread-safe prompt_toolkit UI wrapping OperatingSession and CatKeyer."""
 
@@ -138,12 +146,16 @@ class OperatingConsole:
         )
         self.status_bar = Label(text=session.status_line())
         self.suggestion_bar = Label(text=" Suggestion: (waiting for decoded audio) ")
+        self.macro_bar = Label(
+            text=" Macros: F1=CQ  F2=Exch  F3=AGN  F4=73 | F5/F6=WPM -/+ | Ctrl+R=Apply  Ctrl+L=Log  Ctrl+X=Clear "
+        )
 
         panes = [self.header, self.status_bar, Frame(self.transcript_area, title="Decoded (Tab to focus/scroll)")]
         if self.inject_area is not None:
             panes.append(Frame(self.inject_area, title="Inject pretend decoded text (Enter to feed in)"))
         panes.append(self.suggestion_bar)
-        panes.append(Frame(self.response_area, title="Response (Enter=send/command, Ctrl+R=apply suggestion, Esc=abort)"))
+        panes.append(Frame(self.response_area, title="Response (Enter=send/command, Esc=abort)"))
+        panes.append(self.macro_bar)
 
         kb = self._build_keybindings()
         focused = self.inject_area if self.inject_area is not None else self.response_area
@@ -178,6 +190,14 @@ class OperatingConsole:
         @kb.add("c-l")
         def _manual_log(event):
             self.append_lines(self.session.log_current_qso(keyer=self.keyer))
+
+        for slot in ("f1", "f2", "f3", "f4"):
+            @kb.add(slot)
+            def _fill_macro(event, _slot=slot):
+                text = self.session.expand_macro(_slot)
+                if text:
+                    self._set_response_text(text)
+                    self.app.layout.focus(self.response_area)
 
         @kb.add("f5")
         def _slower(event):
@@ -228,8 +248,11 @@ class OperatingConsole:
     def append_line(self, line: str) -> None:
         self.append_lines([line])
 
-    def handle_decoded_text(self, text: str, tone_hz: float | None = None) -> None:
-        messages, suggestion = self.session.handle_decoded_text(text, keyer=self.keyer, tone_hz=tone_hz)
+    def handle_decoded_text(self, text: str, tone_hz: float | None = None,
+                            rms_db: float | None = None) -> None:
+        messages, suggestion = self.session.handle_decoded_text(
+            text, keyer=self.keyer, tone_hz=tone_hz, rms_db=rms_db,
+        )
 
         def _update():
             for line in messages:
@@ -319,6 +342,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Real-time CW decoder, auto-responder, and operating console."
     )
+    parser.add_argument("--list-devices", action="store_true", help="list available audio devices and exit")
+    parser.add_argument("--list-ports", action="store_true", help="list available serial ports and exit")
     parser.add_argument("--config", default=None,
                         help="optional TOML station config file (CLI flags override config values)")
     parser.add_argument("--checkpoint", default=None,
@@ -327,6 +352,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="optional vocab.txt override (normally read from checkpoint/ONNX metadata)")
     parser.add_argument("--fake-decode", action="store_true",
                         help="skip audio/model and add a manual text injection field for testing")
+    parser.add_argument("--audio-file", default=None,
+                        help="replay a recorded .wav/.mp3/.flac file instead of capturing live audio")
+    parser.add_argument("--realtime-replay", action="store_true",
+                        help="with --audio-file, pace playback at 1x real-time speed")
     parser.add_argument("--device", default=None, help="audio input device name or index")
     parser.add_argument("--serial-port", default=None, help="CAT serial port (e.g. COM5, /dev/ttyUSB0)")
     parser.add_argument("--baud-rate", type=int, default=DEFAULT_SERIAL_SETTINGS["baudrate"])
@@ -358,6 +387,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--udp-log-port", type=int, default=2333)
     parser.add_argument("--window-seconds", type=float, default=8.0)
     parser.add_argument("--stride-seconds", type=float, default=4.0)
+    parser.add_argument("--silence-flush", type=float, default=0.0,
+                        help="flush buffered audio early after this many seconds of silence (0 = disabled)")
+    parser.add_argument("--silence-threshold-db", type=float, default=-45.0,
+                        help="RMS threshold in dBFS below which audio counts as silence for --silence-flush")
     parser.add_argument("--lm", default=None, metavar="PATH",
                         help="path to ham_char_lm.json for CTC beam search + LM decoding")
     parser.add_argument("--lm-weight", type=float, default=0.3)
@@ -373,13 +406,19 @@ def parse_args_with_config(argv: list[str] | None = None) -> argparse.Namespace:
     pre_args, _ = pre_parser.parse_known_args(argv)
 
     parser = build_arg_parser()
+    macros: dict[str, str] = {}
     if pre_args.config:
         cfg_values = load_station_config_toml(pre_args.config)
-        # Convert hyphenated keys in TOML (if any) to argparse dest names.
+        macros = cfg_values.pop("macros", {})
         normalized = {k.replace("-", "_"): v for k, v in cfg_values.items()}
         parser.set_defaults(**normalized)
 
     args = parser.parse_args(argv)
+    args.macros = macros
+
+    if args.list_devices or args.list_ports:
+        return args
+
     if not args.my_call:
         parser.error("--my-call is required (pass on CLI or in --config)")
     if args.mode == "field-day" and (not args.my_class or not args.my_section):
@@ -392,6 +431,13 @@ def parse_args_with_config(argv: list[str] | None = None) -> argparse.Namespace:
 def main():
     args = parse_args_with_config()
 
+    if args.list_devices:
+        print(sd.query_devices())
+    if args.list_ports:
+        print(list_serial_ports_text())
+    if args.list_devices or args.list_ports:
+        return
+
     if args.fake_decode:
         model, vocab, device, device_name, lm = None, None, None, "FAKE (manual injection)", None
     else:
@@ -400,7 +446,10 @@ def main():
         if args.lm:
             from lm.ngram_lm import CharNgramLM
             lm = CharNgramLM.load(args.lm)
-        if args.device is not None:
+        if args.audio_file:
+            device = None
+            device_name = f"FILE: {args.audio_file}"
+        elif args.device is not None:
             device = parse_device(args.device)
             device_name = sd.query_devices(device, "input")["name"]
         else:
@@ -446,10 +495,10 @@ def main():
         udp_log_host=args.udp_log_host,
         udp_log_port=args.udp_log_port,
         civ_enabled=not args.no_civ,
+        macros=args.macros,
     )
     session = OperatingSession(config, active_callsigns=active_callsigns)
 
-    # Create console first so CatKeyer dry-run output logs directly into the transcript pane.
     console = OperatingConsole(
         session=session,
         device_name=device_name,
@@ -479,11 +528,21 @@ def main():
             model, vocab, args.torch_device, MODEL_SAMPLE_RATE,
             window_seconds=args.window_seconds, stride_seconds=args.stride_seconds,
             lm=lm, lm_weight=args.lm_weight, beam_width=args.beam_width,
+            silence_flush_seconds=args.silence_flush,
+            silence_threshold_db=args.silence_threshold_db,
         )
         try:
-            for text in iter_decoded_stream(device, decoder):
+            stream = (
+                iter_audio_file_stream(args.audio_file, decoder, realtime=args.realtime_replay)
+                if args.audio_file else iter_decoded_stream(device, decoder)
+            )
+            for text in stream:
                 if text:
-                    console.handle_decoded_text(text, tone_hz=decoder.last_tone_hz)
+                    console.handle_decoded_text(
+                        text, tone_hz=decoder.last_tone_hz, rms_db=decoder.last_rms_db,
+                    )
+            if args.audio_file:
+                console.append_line(f"[finished replaying {args.audio_file}]")
         except Exception as exc:
             console.append_line(f"[worker error: {exc}]")
 

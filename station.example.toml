@@ -27,3 +27,11 @@ civ_address = "0x94"                   # Icom IC-7300 default
 # no_civ = true                        # uncomment for non-Icom rigs
 tx_wpm = 20.0
 tx_jitter = 0.08
+# silence_flush = 1.2                  # optional early flush after 1.2s of silence
+
+[macros]
+# Placeholders: {my_call}, {my_class}, {my_section}, {my_name}, {my_qth}, {my_rst}, {their_call}, {their_exchange}
+# f1 = "CQ FD DE {my_call} {my_call} K"
+# f2 = "{their_call} DE {my_call} {my_class} {my_section} K"
+# f3 = "DE {my_call} AGN? K"
+# f4 = "R {their_exchange} TU 73"

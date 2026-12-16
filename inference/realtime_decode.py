@@ -1,22 +1,34 @@
-"""Real-time CW (Morse) decoder: capture audio from an input device and print
-decoded text continuously.
+"""Real-time CW (Morse) decoder: capture audio from an input device or replay a
+recorded audio file, run it through a .onnx or .pt model, and yield decoded text.
 
-Supports both PyTorch (.pt) checkpoints and self-contained ONNX (.onnx) exports
-(ONNX inference runs on CPU via onnxruntime without requiring PyTorch).
+ONNX inference runs on CPU via onnxruntime without requiring PyTorch.
 """
 import argparse
 import json
+import math
 import queue
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import sounddevice as sd
+import soundfile as sf
 
 from model.ctc import decode_window_core
 from model.features import MODEL_SAMPLE_RATE, resample_to_model_rate
 from model.vocab import Vocab
 from paths import DATA_ROOT
+
+
+def rms_dbfs(chunk: np.ndarray) -> float:
+    """Return the RMS level of a float audio chunk in dBFS (floored at -96 dB)."""
+    if len(chunk) == 0:
+        return -96.0
+    rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float64))))
+    if rms <= 1e-5:
+        return -96.0
+    return max(-96.0, 20.0 * math.log10(rms))
 
 
 class ONNXDecoder:
@@ -74,13 +86,16 @@ class StreamDecoder:
     """Live, feed-incrementally counterpart to model.ctc.decode_stream.
 
     Uses overlapping windows with core-region trimming so characters straddling
-    window boundaries aren't corrupted. Tracks the most recently detected tone
-    frequency in `last_tone_hz` for UI display.
+    window boundaries aren't corrupted. Tracks `last_tone_hz` and `last_rms_db`
+    for live UI diagnostics, and optionally supports silence-triggered early
+    flushing (`silence_flush_seconds > 0`) to cut turnaround latency on short
+    transmissions.
     """
 
     def __init__(self, model, vocab: Vocab, torch_device: str, sr: int,
                  window_seconds: float = 8.0, stride_seconds: float = 4.0,
-                 lm=None, lm_weight: float = 0.3, beam_width: int = 20, top_k: int = 15):
+                 lm=None, lm_weight: float = 0.3, beam_width: int = 20, top_k: int = 15,
+                 silence_flush_seconds: float = 0.0, silence_threshold_db: float = -45.0):
         self.model = model
         self.vocab = vocab
         self.torch_device = torch_device
@@ -93,12 +108,30 @@ class StreamDecoder:
         self.lm_weight = lm_weight
         self.beam_width = beam_width
         self.top_k = top_k
+        self.silence_flush_samples = int(max(0.0, silence_flush_seconds) * sr)
+        self.silence_threshold_db = silence_threshold_db
+        self._min_flush_samples = int(0.5 * sr)
+        self._has_signal_in_buf = False
+        self._trailing_silence_samples = 0
         self.buf = np.zeros(0, dtype=np.float32)
         self.stream_pos_samples = 0
         self.is_first = True
         self.last_tone_hz: float | None = None
+        self.last_rms_db: float | None = None
 
     def feed(self, chunk: np.ndarray) -> str:
+        chunk = np.asarray(chunk, dtype=np.float32)
+        if len(chunk) == 0:
+            return ""
+
+        chunk_db = rms_dbfs(chunk)
+        self.last_rms_db = chunk_db
+        if chunk_db >= self.silence_threshold_db:
+            self._has_signal_in_buf = True
+            self._trailing_silence_samples = 0
+        elif self._has_signal_in_buf:
+            self._trailing_silence_samples += len(chunk)
+
         self.buf = np.concatenate([self.buf, chunk])
         pieces = []
         while len(self.buf) >= self.window_samples:
@@ -118,9 +151,25 @@ class StreamDecoder:
             self.is_first = False
             self.buf = self.buf[self.stride_samples:]
             self.stream_pos_samples += self.stride_samples
+
+        # Optional low-latency flush after an active transmission goes quiet.
+        if (
+            self.silence_flush_samples > 0
+            and self._has_signal_in_buf
+            and self._trailing_silence_samples >= self.silence_flush_samples
+            and len(self.buf) >= self._min_flush_samples
+        ):
+            flushed = self.flush()
+            if flushed:
+                pieces.append(flushed)
+            self.is_first = True
+            self.stream_pos_samples = 0
+
         return "".join(pieces)
 
     def flush(self) -> str:
+        self._has_signal_in_buf = False
+        self._trailing_silence_samples = 0
         if len(self.buf) == 0:
             return ""
         window_abs_start = self.stream_pos_samples / self.sr
@@ -159,18 +208,48 @@ def iter_decoded_stream(device, decoder: StreamDecoder):
                 yield text
 
 
+def iter_audio_file_stream(audio_path: str | Path, decoder: StreamDecoder,
+                           chunk_seconds: float = 0.5, realtime: bool = False):
+    """Replay a recorded audio file through `decoder`, yielding text chunks as they decode."""
+    audio, native_sr = sf.read(str(audio_path), dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    audio = resample_to_model_rate(audio, native_sr)
+
+    chunk_samples = max(1, int(chunk_seconds * MODEL_SAMPLE_RATE))
+    for start in range(0, len(audio), chunk_samples):
+        chunk = audio[start: start + chunk_samples]
+        if realtime:
+            time.sleep(len(chunk) / MODEL_SAMPLE_RATE)
+        text = decoder.feed(chunk)
+        if text:
+            yield text
+
+    tail = decoder.flush()
+    if tail:
+        yield tail
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Real-time CW audio decoder from an input device (.pt or .onnx model)."
+        description="Real-time CW audio decoder from an input device or recorded audio file (.pt or .onnx)."
     )
     parser.add_argument("--checkpoint", help="path to a .pt checkpoint or .onnx model")
     parser.add_argument("--vocab", default=None,
-                        help="optional vocab.txt override (normally read from the checkpoint/ONNX metadata)")
+                        help="optional vocab.txt override (normally read from checkpoint/ONNX metadata)")
     parser.add_argument("--device", default=None, help="input device name or index (see --list-devices)")
+    parser.add_argument("--audio-file", default=None,
+                        help="replay a recorded .wav/.mp3/.flac file instead of capturing live audio")
+    parser.add_argument("--realtime-replay", action="store_true",
+                        help="with --audio-file, pace chunks at 1x real-time speed")
     parser.add_argument("--window-seconds", type=float, default=8.0,
                         help="decode window length (match training clip length)")
     parser.add_argument("--stride-seconds", type=float, default=4.0,
                         help="window advance stride (window_seconds/2 gives clean stitching)")
+    parser.add_argument("--silence-flush", type=float, default=0.0,
+                        help="flush buffered audio early after this many seconds of silence (0 = disabled)")
+    parser.add_argument("--silence-threshold-db", type=float, default=-45.0,
+                        help="RMS threshold in dBFS below which audio counts as silence for --silence-flush")
     parser.add_argument("--torch-device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--lm", default=None, metavar="PATH",
                         help="path to ham_char_lm.json to enable beam search + LM decoding")
@@ -192,14 +271,23 @@ def main():
         from lm.ngram_lm import CharNgramLM
         lm = CharNgramLM.load(args.lm)
 
-    device = parse_device(args.device)
-    device_info = sd.query_devices(device, "input")
     decoder = StreamDecoder(
         model, vocab, args.torch_device, MODEL_SAMPLE_RATE,
         window_seconds=args.window_seconds, stride_seconds=args.stride_seconds,
         lm=lm, lm_weight=args.lm_weight, beam_width=args.beam_width,
+        silence_flush_seconds=args.silence_flush,
+        silence_threshold_db=args.silence_threshold_db,
     )
 
+    if args.audio_file:
+        print(f"Replaying {args.audio_file} ({'real-time' if args.realtime_replay else 'full speed'}) ...")
+        for text in iter_audio_file_stream(args.audio_file, decoder, realtime=args.realtime_replay):
+            print(text, end="", flush=True)
+        print()
+        return
+
+    device = parse_device(args.device)
+    device_info = sd.query_devices(device, "input")
     print(f"Listening on {device_info['name']!r} at {int(device_info['default_samplerate'])} Hz, "
           f"{args.window_seconds}s windows / {args.stride_seconds}s stride (Ctrl+C to stop) ...")
 

@@ -155,12 +155,45 @@ def test_console_edit_protection_does_not_clobber_user_typing(tmp_path):
 def test_toml_config_and_cli_override(tmp_path):
     cfg_path = tmp_path / "station.toml"
     cfg_path.write_text(
-        '[station]\nmy_call = "W1ABC"\nmode = "field-day"\nmy_class = "3A"\nmy_section = "ENY"\n',
+        '[station]\nmy_call = "W1ABC"\nmode = "field-day"\nmy_class = "3A"\nmy_section = "ENY"\n'
+        '[macros]\nf1 = "CQ TEST DE {my_call} K"\n',
         encoding="utf-8",
     )
     loaded = load_station_config_toml(cfg_path)
     assert loaded["my_call"] == "W1ABC"
+    assert loaded["macros"] == {"f1": "CQ TEST DE {my_call} K"}
 
     args = parse_args_with_config(["--config", str(cfg_path), "--fake-decode", "--mode", "ragchew"])
     assert args.my_call == "W1ABC"
     assert args.mode == "ragchew"
+    assert args.macros == {"f1": "CQ TEST DE {my_call} K"}
+
+
+def test_macros_stats_rms_and_qso_count_resume(tmp_path):
+    cfg = _make_config(tmp_path, my_name="Mike", my_qth="Chicago IL",
+                       macros={"f3": "PSE AGN {their_call} DE {my_call} K"})
+    session = OperatingSession(cfg)
+    keyer = _MockIcomKeyer(14_035_000)
+
+    assert session.expand_macro("f1") == "CQ FD DE W1ABC W1ABC K"
+    session.handle_decoded_text("W1ABC DE K5XYZ 2A WCF K", keyer=keyer, tone_hz=700.0, rms_db=-18.0)
+    assert "-18 dB / 700 Hz" in session.status_line()
+    assert session.expand_macro("f2") == "K5XYZ DE W1ABC 3A ENY 3A ENY K"
+    assert session.expand_macro("f3") == "PSE AGN K5XYZ DE W1ABC K"
+    assert session.expand_macro("f4") == "R 2A WCF TU 73"
+
+    session.complete_transmission("R 2A WCF TU 73", keyer=keyer)
+    stats_out = session.handle_command("/stats")
+    assert any("1 total QSOs" in line and "20m: 1" in line for line in stats_out)
+
+    # Restarting a new session against the same ADIF log restores qso_count.
+    restarted = OperatingSession(cfg)
+    assert restarted.qso_count == 1
+    restarted.handle_decoded_text("...", rms_db=-80.0)
+    assert "SILENT" in restarted.status_line()
+
+
+def test_list_flags_skip_required_station_args():
+    args = parse_args_with_config(["--list-devices", "--list-ports"])
+    assert args.list_devices is True
+    assert args.list_ports is True

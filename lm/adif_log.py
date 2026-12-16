@@ -168,3 +168,11 @@ def load_worked_calls(log_path) -> dict[str, set[str]]:
         if call and band:
             worked.setdefault(band.lower(), set()).add(call.upper())
     return worked
+
+
+def count_qsos(log_path) -> int:
+    """Return the total number of QSO records in an existing ADIF log, or 0."""
+    path = Path(log_path)
+    if not path.exists():
+        return 0
+    return len(parse_records(path.read_text(encoding="utf-8")))

@@ -1,8 +1,8 @@
 """Operating session state and QSO workflow controller for the live TUI.
 
-Separates pure QSO state transitions, station configuration, callsign/duplicate
-checks, slash commands, and ADIF/conversation logging from prompt_toolkit UI
-widgets so everything is thread-safe and unit-testable without hardware.
+Separates pure QSO state transitions, station configuration, CW macros,
+callsign/duplicate checks, slash commands, and ADIF/conversation logging from
+prompt_toolkit UI widgets so everything is thread-safe and unit-testable.
 """
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,7 +12,7 @@ import threading
 from typing import Any
 
 from inference.fcc_uls import is_us_pattern
-from lm.adif_log import append_qso, broadcast_qso_udp, freq_to_band, load_worked_calls
+from lm.adif_log import append_qso, broadcast_qso_udp, count_qsos, freq_to_band, load_worked_calls
 from lm.contact_responder import (
     extract_name,
     extract_qth,
@@ -28,17 +28,22 @@ VALID_MODES = ("field-day", "contact", "ragchew")
 
 
 def load_station_config_toml(path: str | Path) -> dict[str, Any]:
-    """Load station/CLI defaults from a TOML file (Python 3.11+ tomllib)."""
+    """Load station/CLI defaults from a TOML file (Python 3.11+ tomllib).
+
+    Flattens standard sections like [station], [model], [hardware] while
+    preserving [macros] as a nested dict of {f1: ..., f2: ...} templates.
+    """
     try:
         import tomllib
     except ImportError as exc:  # pragma: no cover - Python 3.10 fallback
         raise RuntimeError("--config requires Python 3.11+ (built-in tomllib)") from exc
 
     raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
-    # Allow either flat top-level keys or a [station] section.
     merged: dict[str, Any] = {}
     for k, v in raw.items():
-        if isinstance(v, dict):
+        if k == "macros" and isinstance(v, dict):
+            merged["macros"] = {mk.lower(): str(mv) for mk, mv in v.items()}
+        elif isinstance(v, dict):
             merged.update(v)
         else:
             merged[k] = v
@@ -66,6 +71,7 @@ class StationConfig:
     udp_log_host: str = "255.255.255.255"
     udp_log_port: int = 2333
     civ_enabled: bool = True
+    macros: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -99,7 +105,7 @@ class QsoState:
 
 
 class OperatingSession:
-    """Thread-safe controller for live CW decoding, responses, commands, and logging."""
+    """Thread-safe controller for live CW decoding, responses, macros, commands, and logging."""
 
     def __init__(self, config: StationConfig, active_callsigns: set[str] | None = None,
                  worked_calls: dict[str, set[str]] | None = None):
@@ -113,8 +119,9 @@ class OperatingSession:
         self.manual_band: str | None = config.band.lower() if config.band else None
         self.last_freq_hz: int | None = None
         self.last_tone_hz: float | None = None
+        self.last_rms_db: float | None = None
         self.last_suggestion: str = ""
-        self.qso_count: int = 0
+        self.qso_count: int = count_qsos(config.adif_log)
         self.is_transmitting: bool = False
         self._civ_available: bool = config.civ_enabled
         self._lock = threading.RLock()
@@ -151,6 +158,59 @@ class OperatingSession:
                 return freq_to_band(self.last_freq_hz / 1e6) or None
             return None
 
+    def expand_macro(self, slot: str) -> str:
+        """Expand a canned CW macro slot ('f1'..'f4') using current station & QSO context."""
+        key = slot.lower()
+        with self._lock:
+            my_call = self.config.my_call.upper()
+            my_class = (self.config.my_class or "").upper()
+            my_section = (self.config.my_section or "").upper()
+            my_name = self.config.my_name.upper()
+            my_qth = self.config.my_qth.upper()
+            my_rst = self.config.my_rst.upper()
+            their_call = (self.qso.call or "").upper()
+            their_exch = f"{self.qso.exchange[0]} {self.qso.exchange[1]}" if self.qso.exchange else ""
+            prefix = f"{their_call} DE {my_call}" if their_call else f"DE {my_call}"
+
+            custom = self.config.macros.get(key)
+            if custom:
+                rendered = custom.format(
+                    my_call=my_call,
+                    my_class=my_class,
+                    my_section=my_section,
+                    my_name=my_name,
+                    my_qth=my_qth,
+                    my_rst=my_rst,
+                    their_call=their_call,
+                    their_exchange=their_exch,
+                )
+                return " ".join(rendered.split())
+
+            if key == "f1":
+                cq_type = "FD" if self.config.mode == "field-day" else "CQ"
+                return f"CQ {cq_type} DE {my_call} {my_call} K"
+
+            if key == "f2":
+                if self.config.mode == "field-day":
+                    return f"{prefix} {my_class} {my_section} {my_class} {my_section} K"
+                parts = [f"UR RST {my_rst} {my_rst}"]
+                if my_name:
+                    parts.append(f"NAME {my_name}")
+                if my_qth:
+                    parts.append(f"QTH {my_qth}")
+                parts.append("HW? K")
+                return f"{prefix} " + " ".join(parts)
+
+            if key == "f3":
+                return f"{prefix} AGN? K"
+
+            if key == "f4":
+                if self.config.mode == "field-day":
+                    return f"R {their_exch} TU 73" if their_exch else f"{prefix} TU 73"
+                return f"{prefix} 73 TU SK"
+
+            return ""
+
     def _poll_frequency_safe(self, keyer, *, warn_on_disable: bool = True) -> tuple[int | None, list[str]]:
         """Query radio frequency over CI-V if enabled and idle; auto-pause on failure."""
         notes: list[str] = []
@@ -170,7 +230,8 @@ class OperatingSession:
             return None, notes
 
     def handle_decoded_text(self, text: str, keyer=None,
-                            tone_hz: float | None = None) -> tuple[list[str], str]:
+                            tone_hz: float | None = None,
+                            rms_db: float | None = None) -> tuple[list[str], str]:
         """Process one decoded text chunk and return (transcript_lines, suggested_response)."""
         messages: list[str] = [text]
         self.log_conversation("received", text)
@@ -179,6 +240,8 @@ class OperatingSession:
         with self._lock:
             if tone_hz is not None:
                 self.last_tone_hz = tone_hz
+            if rms_db is not None:
+                self.last_rms_db = rms_db
 
             if "QRQ" in text_upper:
                 new_wpm = self.adjust_wpm(self.config.tx_wpm_step)
@@ -341,7 +404,7 @@ class OperatingSession:
             return [f"[cleared current QSO ({prev})]" if prev else "[current QSO already empty]"]
 
     def handle_command(self, raw: str, keyer=None) -> list[str] | None:
-        """Execute an operator slash command (e.g. /band 20m, /wpm 22, /log).
+        """Execute an operator slash command (e.g. /band 20m, /wpm 22, /stats, /log).
 
         Returns None if `raw` is not a slash command.
         """
@@ -392,12 +455,22 @@ class OperatingSession:
                     return notes + [f"[CI-V OK: {freq_hz / 1e6:.4f} MHz]"]
                 return notes or ["[CI-V enabled]"]
 
+            if cmd == "/stats":
+                band_counts = ", ".join(
+                    f"{b}: {len(calls)}" for b, calls in sorted(self.worked_calls.items())
+                ) or "none"
+                civ_state = "on" if self._civ_available else "paused/off"
+                return [
+                    f"[stats: {self.qso_count} total QSOs | unique by band: {band_counts} | "
+                    f"WPM: {self.current_wpm:.0f} | CI-V: {civ_state}]"
+                ]
+
             if cmd == "/help":
                 return [
                     "[commands: /band <20m|clear> | /wpm <n> | /mode <field-day|contact|ragchew> | "
-                    "/log | /clear | /civ | /help]",
-                    "[hotkeys: Enter=send | Esc=abort TX | Tab=switch pane | Ctrl+R=apply suggestion | "
-                    "Ctrl+L=log QSO | Ctrl+X=clear QSO | F5/F6=WPM -/+ | Ctrl+Q=quit]",
+                    "/log | /clear | /stats | /civ | /help]",
+                    "[hotkeys: F1=CQ F2=Exch F3=AGN F4=73 | F5/F6=WPM -/+ | Enter=send | "
+                    "Esc=abort TX | Tab=switch pane | Ctrl+R=apply suggestion | Ctrl+L=log | Ctrl+X=clear | Ctrl+Q=quit]",
                 ]
 
             return [f"[unknown command {cmd!r} - type /help for commands]"]
@@ -412,9 +485,15 @@ class OperatingSession:
             else:
                 freq_part = "band unset"
             tone_part = f"{self.last_tone_hz:.0f} Hz" if self.last_tone_hz is not None else "-- Hz"
+            if self.last_rms_db is None:
+                lvl_part = "-- dB"
+            elif self.last_rms_db <= -70.0:
+                lvl_part = "SILENT"
+            else:
+                lvl_part = f"{self.last_rms_db:.0f} dB"
             tx_part = " | TRANSMITTING (Esc to abort)" if self.is_transmitting else ""
             return (
                 f" Mode: {self.config.mode} | Working: {self.qso.summary()} | "
-                f"Band: {freq_part} | Tone: {tone_part} | {self.current_wpm:.0f} WPM | "
+                f"Band: {freq_part} | Audio: {lvl_part} / {tone_part} | {self.current_wpm:.0f} WPM | "
                 f"QSOs: {self.qso_count}{tx_part} "
             )
