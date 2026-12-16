@@ -2,8 +2,11 @@
 .claude/settings.local.json
 __pycache__/
 *.pyc
+*.egg-info/
+.pytest_cache/
 *.wav
 *.mp3
 *.pt
 *.onnx
 *.npz
+station.toml

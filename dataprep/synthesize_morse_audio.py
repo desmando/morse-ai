@@ -19,62 +19,27 @@ Usage:
 import argparse
 import csv
 import random
-import sys
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from morse import MORSE_CODE, char_elements, jitter_duration as _jitter
 from paths import DATA_ROOT
 
 SAMPLE_RATE = 8000
 
-MORSE_CODE = {
-    "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.",
-    "G": "--.", "H": "....", "I": "..", "J": ".---", "K": "-.-", "L": ".-..",
-    "M": "--", "N": "-.", "O": "---", "P": ".--.", "Q": "--.-", "R": ".-.",
-    "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-",
-    "Y": "-.--", "Z": "--..",
-    "0": "-----", "1": ".----", "2": "..---", "3": "...--", "4": "....-",
-    "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.",
-    ".": ".-.-.-", ",": "--..--", "?": "..--..", "/": "-..-.", "=": "-...-",
-    "-": "-....-", "'": ".----.", '"': ".-..-.", "(": "-.--.", ")": "-.--.-",
-}
-
-
-def char_elements(ch: str, dot_s: float, dash_s: float, gap_s: float):
-    code = MORSE_CODE.get(ch)
-    if code is None:
-        return []
-    elements = []
-    for i, sym in enumerate(code):
-        if i > 0:
-            elements.append((gap_s, False))
-        elements.append((dash_s if sym == "-" else dot_s, True))
-    return elements
-
-
-def _jitter(duration: float, rng, amount: float) -> float:
-    """Real keying isn't metronome-exact - nudge each element's duration by a
-    small random factor (clamped so nothing collapses to ~0 or doubles)."""
-    if amount <= 0:
-        return duration
-    factor = max(0.5, min(1.5, rng.gauss(1.0, amount)))
-    return duration * factor
-
 
 def synthesize_line(text: str, wpm: float, tone_hz: float, sr: int = SAMPLE_RATE,
-                     farnsworth_wpm: float = None, ramp_s: float = 0.004,
-                     timing_jitter: float = 0.0, rng=None):
+                     farnsworth_wpm: float | None = None, ramp_s: float = 0.004,
+                     timing_jitter: float = 0.0, dash_weight: float = 3.0, rng=None):
     """Returns (audio, char_spans) where char_spans is [(char, start_s, end_s), ...]
     for every transmitted (non-space, mapped) character - exact, not approximate,
-    even with timing_jitter applied (each element's randomized duration is what
-    actually gets rendered, so spans always match the audio precisely)."""
+    even with timing_jitter or non-standard straight-key dash_weight applied."""
     rng = rng or random.Random()
     char_wpm = farnsworth_wpm if farnsworth_wpm else wpm
     dot_s = 1.2 / char_wpm
-    dash_s = 3 * dot_s
+    dash_s = dash_weight * dot_s
     intra_gap_s = dot_s
 
     dot_s_target = 1.2 / wpm
@@ -175,20 +140,24 @@ def main():
     parser.add_argument("--clip-seconds", type=float, default=4.0)
     parser.add_argument("--max-lines", type=int, default=0, help="0 = all lines in the text file")
     parser.add_argument("--timing-jitter", type=float, default=0.0,
-                         help="relative std-dev of random per-element timing variation (e.g. 0.08 = ~8%%), "
-                              "0 = perfectly metronomic. Real human keying isn't perfectly even.")
+                        help="relative std-dev of random per-element timing variation (e.g. 0.08 = ~8%%)")
+    parser.add_argument("--weight-range", default="3.0,3.0",
+                        help="dash-to-dot length ratio range (e.g. 2.6,3.5 for human straight-key fists)")
+    parser.add_argument("--farnsworth-prob", type=float, default=0.0,
+                        help="probability of synthesizing a line with Farnsworth spacing (faster chars, slower gaps)")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
     wpm_lo, wpm_hi = (float(x) for x in args.wpm_range.split(","))
     hz_lo, hz_hi = (float(x) for x in args.tone_hz_range.split(","))
+    weight_lo, weight_hi = (float(x) for x in args.weight_range.split(","))
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     Path(args.manifest_out).parent.mkdir(parents=True, exist_ok=True)
 
-    lines = [l.strip() for l in Path(args.text_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+    lines = [line.strip() for line in Path(args.text_file).read_text(encoding="utf-8").splitlines() if line.strip()]
     if args.max_lines:
         lines = lines[: args.max_lines]
 
@@ -197,8 +166,17 @@ def main():
         wpm = rng.uniform(wpm_lo, wpm_hi)
         tone_hz = rng.uniform(hz_lo, hz_hi)
         amp = rng.uniform(0.6, 1.0)
+        dash_weight = rng.uniform(weight_lo, weight_hi)
+        farnsworth_wpm = (
+            rng.uniform(max(wpm + 3.0, 18.0), max(wpm + 10.0, 28.0))
+            if (args.farnsworth_prob > 0 and rng.random() < args.farnsworth_prob)
+            else None
+        )
 
-        audio, char_spans = synthesize_line(line, wpm, tone_hz, timing_jitter=args.timing_jitter, rng=rng)
+        audio, char_spans = synthesize_line(
+            line, wpm, tone_hz, farnsworth_wpm=farnsworth_wpm,
+            timing_jitter=args.timing_jitter, dash_weight=dash_weight, rng=rng,
+        )
         audio = audio * amp
 
         for j, (clip_audio, label) in enumerate(slice_into_clips(audio, char_spans, SAMPLE_RATE, args.clip_seconds)):

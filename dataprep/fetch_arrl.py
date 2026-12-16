@@ -13,18 +13,16 @@ Usage:
 """
 import argparse
 import re
-import sys
 import time
 from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paths import DATA_ROOT
 
 HEADERS = {
-    "User-Agent": "morse-ai-dataprep/0.1 (personal research project; contact combat.medic@gmail.com)"
+    "User-Agent": "morse-ai-dataprep/0.1 (https://github.com/desmando/morse-ai)"
 }
 
 MP3_LINK_RE = re.compile(r'href="([^"]*?(\d{6})_(\d+)WPM\.mp3)"', re.IGNORECASE)

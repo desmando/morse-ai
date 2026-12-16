@@ -1,30 +1,28 @@
 # morse-ai
 
 Real-time CW decoder and operating console. Listens to your radio's audio
-output, decodes Morse code as it arrives, and suggests the correct response
-pre-filled in an editable field — press Enter to transmit it as CW.
+output, decodes Morse code as it arrives, and suggests the next transmission
+in an editable field — press Enter to key it out as CW.
 
 Works for **ARRL Field Day** (contest exchange), **normal HF contacts**
-(RST, name, QTH), and **rag chewing** (decoder and logging active, response
+(RST, name, QTH), and **rag chewing** (decoder and logging active; response
 field pre-fills the other station's callsign so you can type from there).
 
 ## Hardware you need
 
 - An HF radio capable of CW
-- Audio from the radio into the computer — either the radio's built-in USB
-  audio (the IC-7300 has this; most modern rigs do) or a USB sound card
-  connected to the audio out
-- A serial/USB connection for CW keying — the software toggles the RTS or DTR
-  control line in Morse timing. Which line your radio uses depends on the model
-  and cable; check your manual for the USB SEND or keying assignment and use
-  `--key-line rts` or `--key-line dtr` accordingly
+- Audio from the radio into the computer (built-in USB audio such as the
+  IC-7300, or a USB sound card connected to audio out)
+- Optional: a serial/USB connection for CW keying via RTS or DTR (`--key-line
+  rts` or `--key-line dtr`). Without a serial port, the console runs in
+  receive + assist + logging mode.
 
 ## Installation
 
-**Python 3.10 or later required.**
+**Python 3.10 or later required** (3.11+ recommended for `--config` TOML files).
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/desmando/morse-ai.git
 cd morse-ai
 python -m venv .venv
 
@@ -33,222 +31,168 @@ python -m venv .venv
 # Mac/Linux
 source .venv/bin/activate
 
-pip install -r requirements.txt
+# Lightweight ONNX CPU inference (no PyTorch needed):
+pip install -e ".[onnx]"
+
+# Or for PyTorch (.pt checkpoints / training):
+pip install -e .
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # or cu124 for NVIDIA GPU
 ```
 
-Install PyTorch separately — pick the right build for your machine:
+Installing with `pip install -e .` registers four CLI commands:
+- `morse-ai` — full operating console (`inference/tui.py`)
+- `morse-decode` — standalone streaming CW decoder (`inference/realtime_decode.py`)
+- `morse-fcc-sync` — download/index the FCC active US callsign database (`inference/fcc_uls.py`)
+- `morse-log` — summarize ADIF logs and export ARRL Field Day Cabrillo 3.0 (`lm/adif_log.py`)
+
+## Get the model
+
+Trained model weights are not checked into git. Download a `.onnx` or `.pt`
+model from the [Releases page](../../releases) and pass it via `--checkpoint`.
+
+Both `.pt` checkpoints and newly exported `.onnx` models embed the character
+vocabulary directly, so no separate `vocab.txt` or `MORSE_AI_DATA` setup is
+required for inference. (Legacy checkpoints can still pass `--vocab`.)
+
+Logs and optional data default to `C:\morse-ai-data` on Windows or
+`~/morse-ai-data` on macOS/Linux; override with `MORSE_AI_DATA`.
+
+## Station config file (recommended)
+
+Generate a `station.toml` interactively with the setup wizard (or copy
+`station.example.toml`), then launch with a single command:
 
 ```bash
-# CPU only (fine for inference — no GPU needed to run the TUI)
-pip install torch --index-url https://download.pytorch.org/whl/cpu
+morse-ai --init-config station.toml
+morse-ai --config station.toml
 
-# CUDA (if you have an NVIDIA GPU)
-pip install torch --index-url https://download.pytorch.org/whl/cu124
+# Override any field from the CLI:
+morse-ai --config station.toml --mode contact
 ```
-
-## Get the model checkpoint
-
-The trained model weights are not in this repo. Download the latest `.pt`
-checkpoint file from the [Releases page](../../releases) and put it anywhere
-convenient — you'll pass the path via `--checkpoint`.
-
-The `vocab.txt` file must also be accessible. By default the software looks
-for it at `$MORSE_AI_DATA/manifests/vocab.txt`. Set that environment variable
-to point at your data directory:
-
-```bash
-# Windows
-set MORSE_AI_DATA=C:\morse-ai-data
-# Mac/Linux
-export MORSE_AI_DATA=/path/to/morse-ai-data
-```
-
-Then put `vocab.txt` at `<MORSE_AI_DATA>/manifests/vocab.txt`.
 
 ## Optional: FCC callsign verification
 
-Downloads the FCC active amateur license database and builds a local index so
-decoded US callsigns are flagged if they don't match any real license. Takes a
-few minutes and about 300 MB. The TUI runs fine without it — verification is
-just skipped.
+Downloads the FCC active amateur license database (~175 MB zip) and builds a
+local index so decoded US callsigns not matching an active license are flagged
+in the transcript:
 
 ```bash
-python inference/fcc_uls.py --download
+morse-fcc-sync --download
 ```
-
-Run again periodically (the FCC refreshes the data weekly) or use `--rebuild`
-to reindex without re-downloading.
-
----
 
 ## Operating modes
 
 ### Field Day
 
 ```bash
-python inference/tui.py \
-    --checkpoint /path/to/checkpoint.pt \
+morse-ai --checkpoint /path/to/model.onnx \
     --my-call W1ABC --my-class 3A --my-section ENY
 ```
-
-Stages through a Field Day contest exchange: CQ → callsign → class/section →
-`TU 73` sign-off. ADIF records include `CONTEST_ID`, `CLASS`, and `ARRL_SECT`.
-Duplicate-contact detection checks the ADIF log and suggests `QSO B4` if the
-callsign is already logged on the current band.
 
 ### Normal HF contact
 
 ```bash
-python inference/tui.py \
-    --checkpoint /path/to/checkpoint.pt \
-    --mode contact \
-    --my-call W1ABC --my-name Mike --my-qth "Chicago IL"
+morse-ai --checkpoint /path/to/model.onnx \
+    --mode contact --my-call W1ABC --my-name Mike --my-qth "Chicago IL"
 ```
-
-Stages through a standard contact: CQ → RST + name + QTH → acknowledge theirs
-and send yours → 73/SK sign-off. The responder picks up the other station's
-name and QTH from their decoded text and acknowledges them by name if it caught
-it. ADIF records use `RST_SENT`, `RST_RCVD`, `NAME`, and `QTH`.
-
-Use `--my-rst` to set the signal report you send (default `599`).
 
 ### Rag chew
 
 ```bash
-python inference/tui.py \
-    --checkpoint /path/to/checkpoint.pt \
-    --mode ragchew \
-    --my-call W1ABC
+morse-ai --checkpoint /path/to/model.onnx \
+    --mode ragchew --my-call W1ABC
 ```
 
-Decoder and logging work normally. The response field just pre-fills
-`K5XYZ DE W1ABC ` so you're not hunting for the callsign in the transcript —
-you type the rest yourself.
-
----
-
-## Before you key the transmitter — use `--cat-dry-run` first
-
-Simulates keying without opening the serial port. Key-down/up transitions are
-logged to the transcript with timestamps so you can verify the timing before
-going on-air:
+### Dry-run keying, audio-file replay & testing without hardware
 
 ```bash
-python inference/tui.py \
-    --checkpoint /path/to/checkpoint.pt \
-    --serial-port COM5 --cat-dry-run \
-    --mode contact --my-call W1ABC --my-name Mike --my-qth "Chicago IL"
-```
+# List available audio devices and serial ports
+morse-ai --list-devices --list-ports
 
----
-
-## What the TUI does
-
-- **Top pane**: the running decoded transcript, scrollable
-- **Bottom pane**: the suggested response, auto-filled after each decoded
-  chunk — edit it freely, then press **Enter** to transmit it as CW
-
-**Transmitting**: Enter keys the response at `--tx-wpm` with `--tx-jitter`
-timing randomness so it doesn't sound machine-generated. Press **Escape** to
-abort mid-send — stops within one dot/dash, forces the key up, does not log
-the QSO.
-
-**Speed adjustment**: QRQ or QRS in decoded text steps the transmit speed up
-or down by `--tx-wpm-step` (default 5 WPM), clamped to
-`[--tx-wpm-min, --tx-wpm-max]`. Current speed shows in the header.
-
-**QSO logging**: triggered when you transmit a sign-off (`TU 73` in Field Day
-mode; `73` or `SK` in contact/ragchew mode). The software polls the radio's
-operating frequency over CI-V (Icom only — ignored gracefully on other
-brands), appends an ADIF record to `--adif-log`, and broadcasts it over UDP
-so other logging software on the network picks it up in real time.
-
-**Conversation log**: every decoded chunk received and every transmission you
-send is appended to `--conversation-log` as timestamped JSONL — both sides of
-every exchange in one file. Useful for reviewing contacts afterward or as
-training data for improving the auto-responder.
-
-**Callsign verification**: decoded US-pattern callsigns not found in the FCC
-active-license index get a "verify before logging" flag in the transcript.
-Non-US callsigns are never checked.
-
-**Duplicate contacts** (Field Day and contact modes): before filling the
-response field, checks the ADIF log for the other station's callsign on the
-current band. Suggests `QSO B4` if already logged, or shows a non-transmittable
-informational note if they're calling CQ.
-
----
-
-## Key flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--checkpoint` | *(required)* | Path to the `.pt` model file |
-| `--my-call` | *(required)* | Your callsign |
-| `--mode` | `field-day` | `field-day`, `contact`, or `ragchew` |
-| `--my-class` | *(required for field-day)* | Field Day class, e.g. `3A` |
-| `--my-section` | *(required for field-day)* | ARRL/RAC section, e.g. `ENY` |
-| `--my-name` | | Your name — used in contact/ragchew responses |
-| `--my-qth` | | Your QTH — used in contact responses |
-| `--my-rst` | `599` | RST to send the other station in contact mode |
-| `--device` | *(prompted)* | Audio input device name or index |
-| `--serial-port` | *(prompted)* | Serial port for CW keying, e.g. `COM5` |
-| `--key-line` | `rts` | Which serial line keys CW: `rts` or `dtr` |
-| `--civ-address` | `0x94` | Icom CI-V address for frequency polling (IC-7300 default) |
-| `--cat-dry-run` | off | Log key-down/up transitions without opening the serial port |
-| `--tx-wpm` | `20` | Starting transmit speed in WPM |
-| `--tx-wpm-step` | `5` | WPM change per QRQ/QRS |
-| `--tx-wpm-min` | `5` | Floor for QRS speed reduction |
-| `--tx-wpm-max` | `40` | Ceiling for QRQ speed increase |
-| `--tx-jitter` | `0.08` | Per-element timing randomness |
-| `--adif-log` | `<DATA>/logs/qso_log.adi` | ADIF log file |
-| `--conversation-log` | `<DATA>/logs/conversation_log.jsonl` | Timestamped sent/received log |
-| `--udp-log-host` | `255.255.255.255` | UDP broadcast address |
-| `--udp-log-port` | `2333` | UDP port |
-| `--no-udp-log` | off | Disable UDP broadcast |
-| `--window-seconds` | `8.0` | Decode window length |
-| `--stride-seconds` | `4.0` | Overlap stride — `window/2` gives clean boundary stitching |
-
----
-
-## CI-V frequency polling — Icom radios only
-
-After each QSO sign-off, the software reads the operating frequency over CI-V
-to record the band in the ADIF log. This only works with Icom radios. On any
-other brand it fails silently and the QSO is logged without a
-frequency/band field. The default CI-V address (`0x94`) matches the IC-7300;
-other models may need a different value — check the radio's CI-V settings menu.
-
-## UDP logging integration
-
-Every completed QSO is broadcast as a raw ADIF record over UDP immediately
-after it's written to the log file. Many ham logging programs (N1MM+, N3FJP,
-Log4OM) listen on port 2333 to pick up contacts in real time. To target a
-specific machine instead of broadcasting to the whole subnet:
-
-```bash
---udp-log-host 192.168.1.50 --udp-log-port 2333
-```
-
-Disable entirely with `--no-udp-log`.
-
-## Testing without hardware — fake-decode mode
-
-No radio, no audio device, no checkpoint needed. Opens the TUI with an extra
-input field to type pretend decoded text and see what the response logic
-generates. Works with any `--mode`.
-
-```bash
-# Field Day
-python inference/tui.py --fake-decode \
+# Replay a recorded .wav/.mp3 file through the full live TUI (no radio needed)
+morse-ai --checkpoint /path/to/model.onnx --audio-file recording.wav --realtime-replay \
     --my-call W1ABC --my-class 3A --my-section ENY
 
-# Normal contact
-python inference/tui.py --fake-decode --mode contact \
-    --my-call W1ABC --my-name Mike --my-qth "Chicago IL"
+# Dry-run CAT keying (logs key-down/up timestamps cleanly into the transcript pane)
+morse-ai --checkpoint /path/to/model.onnx --serial-port COM5 --cat-dry-run \
+    --my-call W1ABC --my-class 3A --my-section ENY
 
-# Rag chew
-python inference/tui.py --fake-decode --mode ragchew --my-call W1ABC
+# Fake-decode mode (no radio, audio device, or checkpoint needed)
+morse-ai --fake-decode --mode contact \
+    --my-call W1ABC --my-name Mike --my-qth "Chicago IL"
 ```
 
-Tab/Shift+Tab cycle between the inject field and the response field.
+## TUI controls & slash commands
+
+- **Live status bar**: shows operating mode, currently tracked station &
+  exchange, band/frequency, live audio level (dBFS) & detected CW pitch in Hz,
+  TX WPM, and total QSO count (restored from your ADIF log on restart).
+- **Edit protection**: incoming decodes never overwrite a response you have
+  started editing; new suggestions appear in the hint bar and can be pulled in
+  with `Ctrl+R`.
+- **Signal & decoding controls**:
+  - `--tone-hz 650 --tone-lock-bw 150` (or `/tone 650` live) locks tone tracking
+    around your radio's CW sidetone pitch so louder adjacent QRM cannot hijack
+    the crop window.
+  - `--min-tone-snr-db 6.0` suppresses phantom character hallucinations during
+    pure-static pauses.
+  - `--lm <ham_char_lm.json> --lm-weight 0.3 --lm-beta 0.2 --lexicon-bonus 1.0`
+    enables multi-order stupid-backoff LM beam search with cross-window prefix
+    carryover and word-boundary boosting for CW prosigns, ARRL sections, and
+    active FCC US callsigns.
+- **Low-latency silence flush & live preview**: pass `--silence-flush 1.2`
+  (optionally with `--silence-margin-db 6.0` for adaptive noise-floor tracking
+  on noisy HF bands) to flush buffered audio early on pauses, and `--live-preview`
+  to show a tentative preview of the trailing buffer between commits.
+- **Hotkeys**:
+  - `F1` / `F2` / `F3` / `F4` — fill response with CQ / Exchange / AGN? / 73 macro (customizable under `[macros]` in `station.toml`)
+  - `F5` / `F6` — step TX speed down / up by `--tx-wpm-step`
+  - `Enter` — transmit response (or execute slash command)
+  - `Esc` — abort transmission in progress (forces key up)
+  - `Tab` / `Shift+Tab` — cycle focus (including the scrollable transcript pane)
+  - `Ctrl+R` — apply latest auto-suggestion into the response field
+  - `Ctrl+L` — manually log the current QSO
+  - `Ctrl+X` — clear the current QSO state
+  - `Ctrl+Q` / `Ctrl+C` — quit
+- **Slash commands** (typed in the response box, never keyed over CW):
+  - `/band 20m` (or `/band clear`) — set manual band for non-Icom rigs
+  - `/wpm 22` — set transmit WPM directly
+  - `/match` — match your TX WPM to the heard station's estimated RX WPM
+  - `/tone 650` (or `/tone auto`) — lock/unlock CW pitch tracking live
+  - `/mode field-day|contact|ragchew` — switch operating mode live
+  - `/log` — log current QSO immediately
+  - `/clear` — clear current QSO state
+  - `/stats` — show total QSOs, per-band unique counts, WPM, and CI-V state
+  - `/civ` (or `/rig`) — re-enable / retry frequency polling
+  - `/help` — show commands and hotkeys
+
+## Frequency polling (Icom CI-V & Hamlib `rigctld`)
+
+After sign-off (or when checking duplicates), frequency polling reads the
+operating frequency via either:
+- **Hamlib `rigctld`** (any radio brand — Yaesu, Kenwood, Elecraft, Icom, Flex,
+  SDRs): pass `--rigctld 127.0.0.1:4532` (works even without a serial keyer).
+- **Icom CI-V** (default over the CAT serial port, address `0x94` for IC-7300).
+
+On rigs without either, pass `--no-civ` and optionally `--band 20m` (or `/band 20m`).
+If frequency polling times out, auto-polling pauses automatically so decoding isn't
+stalled, and QSOs still log cleanly to ADIF.
+
+## Log summary & Cabrillo export
+
+```bash
+# Print QSO totals, unique callsigns, per-band breakdown, and duplicate count
+morse-log --adif /path/to/qso_log.adi --summary
+
+# Export an ARRL Field Day Cabrillo 3.0 log
+morse-log --adif /path/to/qso_log.adi --cabrillo field_day.cbr \
+    --my-call W1ABC --my-class 3A --my-section ENY
+```
+
+## Running tests & lint
+
+```bash
+pip install -e ".[dev]"
+ruff check .
+pytest
+```

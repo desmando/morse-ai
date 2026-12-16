@@ -37,10 +37,8 @@ and reported, not guessed at.
 import argparse
 import re
 import shutil
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paths import DATA_ROOT
 
 PAGES = [

@@ -42,7 +42,6 @@ import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paths import DATA_ROOT
 
 NOISE_RAMP_DIR = DATA_ROOT / "manifests" / "noise_ramp"
@@ -189,10 +188,10 @@ def main():
         write_state(label, resume_from)  # record what we're attempting BEFORE attempting it, so a
         try:                             # crash mid-attempt still leaves a correct resume point behind
             checkpoint_dir = run_phase(label, manifest, resume_from)
-        except PhaseCrashed as exc:
+        except PhaseCrashed:
             write_state(label, resume_from, halted_reason="crashed_no_status")
             raise
-        except PhaseNotConverged as exc:
+        except PhaseNotConverged:
             write_state(label, resume_from, halted_reason="not_converged")
             raise
         best_ckpt, best_cer = pick_best_checkpoint(checkpoint_dir, manifest)
