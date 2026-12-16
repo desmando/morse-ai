@@ -20,7 +20,6 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import butter, filtfilt, hilbert
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paths import DATA_ROOT
 
 

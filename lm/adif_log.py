@@ -1,20 +1,11 @@
-"""Appends ADIF (Amateur Data Interchange Format) QSO records to a log file
-- the standard format ham logging software (N1MM, N3FJP, Log4OM, etc.)
-imports, so this log can be merged into a "real" contest log afterward.
+"""ADIF 3.1.7 QSO record formatting, file logging, UDP broadcast, and parsing.
 
-Verified against the ADIF 3.1.7 specification (adif.org/317/ADIF_317.htm)
-rather than assumed:
-  - File/record syntax: case-insensitive <TAG:LENGTH>VALUE data specifiers,
-    header terminated by <EOH>, each QSO record terminated by <EOR>.
-  - CLASS, ARRL_SECT, SRX_STRING are about the CONTACTED station; only
-    STATION_CALLSIGN and MY_ARRL_SECT/STX_STRING are about one's own
-    station - there's no MY_CLASS field, which is why the free-text
-    STX_STRING/SRX_STRING exchange pair (what real Field Day logging
-    software actually uses) carries the full "class section" text
-    regardless, rather than relying solely on the structured fields.
-  - CONTEST_ID enumeration value for ARRL Field Day is "ARRL-FIELD-DAY"
-    (not the "ARRL-FD" abbreviation that would otherwise be a reasonable
-    guess) - confirmed against the spec's Contest ID enumeration table.
+Verified against the ADIF 3.1.7 specification (adif.org/317/ADIF_317.htm):
+  - Case-insensitive <TAG:LENGTH>VALUE specifiers; header ends with <EOH>,
+    each QSO record ends with <EOR>.
+  - CLASS, ARRL_SECT, SRX_STRING describe the contacted station;
+    STATION_CALLSIGN, MY_ARRL_SECT, STX_STRING describe our station.
+  - CONTEST_ID for ARRL Field Day is "ARRL-FIELD-DAY".
 """
 import re
 import socket
@@ -45,31 +36,39 @@ def _field(tag: str, value: str) -> str:
     return f"<{tag}:{len(value)}>{value}"
 
 
-def format_qso_record(my_call: str, their_call: str, freq_hz: float, mode: str = "CW", when=None, *,
-                       my_class: str | None = None, my_section: str | None = None,
-                       their_exchange: tuple[str, str] | None = None,
-                       rst_sent: str | None = None, rst_rcvd: str | None = None,
-                       their_name: str | None = None, their_qth: str | None = None) -> str:
-    """Returns one ADIF QSO record (fields + <EOR>, newline-terminated).
+def format_qso_record(my_call: str, their_call: str, freq_hz: float | None = None,
+                      mode: str = "CW", when=None, *,
+                      band: str | None = None,
+                      my_class: str | None = None, my_section: str | None = None,
+                      their_exchange: tuple[str, str] | None = None,
+                      rst_sent: str | None = None, rst_rcvd: str | None = None,
+                      their_name: str | None = None, their_qth: str | None = None) -> str:
+    """Return one ADIF QSO record (fields + <EOR>, newline-terminated).
 
-    For Field Day: pass my_class, my_section, and optionally their_exchange
-    (class, section) - writes CONTEST_ID, MY_ARRL_SECT, STX/SRX_STRING.
-    For general contacts: pass rst_sent/rst_rcvd/their_name/their_qth as
-    available - writes RST_SENT, RST_RCVD, NAME, QTH instead."""
+    `freq_hz` is optional so radios without CI-V polling (or receive-only
+    sessions) still log cleanly, optionally with a manually supplied `band`.
+    """
     when = when or datetime.now(timezone.utc)
-    freq_mhz = freq_hz / 1e6
 
     fields = [
         _field("CALL", their_call.upper()),
         _field("QSO_DATE", when.strftime("%Y%m%d")),
         _field("TIME_ON", when.strftime("%H%M%S")),
-        _field("FREQ", f"{freq_mhz:.6f}"),
+    ]
+
+    resolved_band = band.lower() if band else ""
+    if freq_hz is not None:
+        freq_mhz = freq_hz / 1e6
+        fields.append(_field("FREQ", f"{freq_mhz:.6f}"))
+        if not resolved_band:
+            resolved_band = freq_to_band(freq_mhz)
+
+    fields.extend([
         _field("MODE", mode.upper()),
         _field("STATION_CALLSIGN", my_call.upper()),
-    ]
-    band = freq_to_band(freq_mhz)
-    if band:
-        fields.append(_field("BAND", band))
+    ])
+    if resolved_band:
+        fields.append(_field("BAND", resolved_band))
 
     if my_section:
         my_exchange_str = f"{my_class} {my_section}" if my_class else my_section
@@ -96,7 +95,7 @@ def format_qso_record(my_call: str, their_call: str, freq_hz: float, mode: str =
 
 def _adif_header() -> str:
     return (
-        "morse-ai Field Day log\n"
+        "morse-ai QSO log\n"
         f"<ADIF_VER:{len(ADIF_VERSION)}>{ADIF_VERSION}\n"
         "<PROGRAMID:8>morse-ai\n"
         "<EOH>\n"
@@ -104,9 +103,7 @@ def _adif_header() -> str:
 
 
 def append_qso(log_path, **kwargs) -> str:
-    """Builds one QSO record via format_qso_record(**kwargs) and appends it
-    to log_path, writing the ADIF header first if the file doesn't exist
-    yet. Returns the record that was written."""
+    """Format one QSO record and append it to log_path, writing the ADIF header if new."""
     record = format_qso_record(**kwargs)
     path = Path(log_path)
     is_new = not path.exists()
@@ -119,25 +116,15 @@ def append_qso(log_path, **kwargs) -> str:
 
 
 def broadcast_qso_udp(record: str, host: str = "255.255.255.255", port: int = 2333) -> None:
-    """Broadcasts one ADIF QSO record over UDP - the common integration
-    mechanism several ham logging programs (N1MM, N3FJP, Log4OM, etc.) use
-    to pick up contacts logged by another program on the same network in
-    real time. Sends just the record (as returned by append_qso/
-    format_qso_record), not the file header - listeners expect one ADIF
-    record per datagram. Default host is the limited broadcast address so
-    any listener on the local subnet receives it without needing to be
-    configured with this machine's specific IP; pass a unicast address
-    (e.g. "127.0.0.1") to target one specific listener instead."""
+    """Broadcast one ADIF QSO record over UDP for external logging software."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        if host in ("255.255.255.255",) or host.endswith(".255"):
+        if host == "255.255.255.255" or host.endswith(".255"):
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         sock.sendto(record.encode("utf-8"), (host, port))
 
 
 def parse_records(text: str) -> list[dict]:
-    """Parses ADIF <TAG:LENGTH>VALUE data back into a list of per-QSO field
-    dicts, skipping the header (anything before <EOH>). <EOH>/<EOR> are
-    bare markers with no length/value, handled separately from fielded tags."""
+    """Parse ADIF <TAG:LENGTH>VALUE records, skipping everything before <EOH>."""
     records = []
     current: dict = {}
     in_header = True
@@ -171,9 +158,7 @@ def parse_records(text: str) -> list[dict]:
 
 
 def load_worked_calls(log_path) -> dict[str, set[str]]:
-    """Returns {band: {callsign, ...}} from an existing ADIF log, so
-    duplicate-contact checking survives restarting the TUI mid-event.
-    Returns {} if the log doesn't exist yet."""
+    """Return {band: {callsign, ...}} from an existing ADIF log, or {} if absent."""
     path = Path(log_path)
     if not path.exists():
         return {}
@@ -181,5 +166,5 @@ def load_worked_calls(log_path) -> dict[str, set[str]]:
     for rec in parse_records(path.read_text(encoding="utf-8")):
         call, band = rec.get("CALL"), rec.get("BAND")
         if call and band:
-            worked.setdefault(band, set()).add(call.upper())
+            worked.setdefault(band.lower(), set()).add(call.upper())
     return worked

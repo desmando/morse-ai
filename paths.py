@@ -1,15 +1,21 @@
-"""Shared path config.
+"""Shared path configuration.
 
-Code lives in this repo (synced via OneDrive between machines). Bulk
-generated/downloaded data (audio clips, manifests, synthetic corpora) does
-NOT - it's regenerable junk, often large, and syncing gigabytes of WAV files
-through OneDrive between the laptop and the RTX 3080 desktop is pure waste.
-So DATA_ROOT defaults to a local-only path outside the OneDrive tree; each
-machine gets its own copy, produced by re-running the dataprep/model scripts.
-
-Override with the MORSE_AI_DATA environment variable if you want it elsewhere.
+Bulk generated/downloaded data (audio clips, manifests, synthetic corpora, logs)
+is kept outside the repo tree so large regenerable artifacts aren't synced with
+source code. Override the location with the MORSE_AI_DATA environment variable.
 """
 import os
+import sys
 from pathlib import Path
 
-DATA_ROOT = Path(os.environ.get("MORSE_AI_DATA", r"C:\morse-ai-data"))
+
+def default_data_root() -> Path:
+    env = os.environ.get("MORSE_AI_DATA")
+    if env:
+        return Path(env)
+    if sys.platform == "win32":
+        return Path(r"C:\morse-ai-data")
+    return Path.home() / "morse-ai-data"
+
+
+DATA_ROOT = default_data_root()

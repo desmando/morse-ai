@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "morse-ai"
+version = "0.1.0"
+description = "Real-time CW (Morse code) decoder, auto-responder, and operating console."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "soundfile",
+    "sounddevice",
+    "prompt_toolkit",
+    "pyserial",
+    "requests",
+]
+
+[project.optional-dependencies]
+onnx = ["onnxruntime"]
+export = ["onnx", "onnxruntime"]
+dev = ["pytest"]
+
+[project.scripts]
+morse-ai = "inference.tui:main"
+morse-decode = "inference.realtime_decode:main"
+morse-fcc-sync = "inference.fcc_uls:main"
+
+[tool.setuptools]
+py-modules = ["morse", "paths"]
+
+[tool.setuptools.packages.find]
+include = ["dataprep*", "export*", "inference*", "lm*", "model*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

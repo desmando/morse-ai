@@ -5,9 +5,13 @@ soundfile
 sounddevice
 prompt_toolkit
 pyserial
-tqdm
 
-# torch is intentionally not pinned here - install separately per machine:
-#   ARM64 laptop (CPU only):  pip install torch --index-url https://download.pytorch.org/whl/cpu
-#   RTX 3080 box (CUDA):      pip install torch --index-url https://download.pytorch.org/whl/cu124
-# (check https://pytorch.org/get-started/locally/ for the current CUDA index tag)
+# Install the project in editable mode for clean imports and CLI entry points:
+#   pip install -e .
+#
+# For lightweight ONNX CPU inference (no PyTorch required):
+#   pip install -e ".[onnx]"
+#
+# For PyTorch training or .pt checkpoint inference, install torch separately:
+#   CPU only:  pip install torch --index-url https://download.pytorch.org/whl/cpu
+#   CUDA:      pip install torch --index-url https://download.pytorch.org/whl/cu124

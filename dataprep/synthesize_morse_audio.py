@@ -25,43 +25,10 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from morse import MORSE_CODE, char_elements, jitter_duration as _jitter
 from paths import DATA_ROOT
 
 SAMPLE_RATE = 8000
-
-MORSE_CODE = {
-    "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.",
-    "G": "--.", "H": "....", "I": "..", "J": ".---", "K": "-.-", "L": ".-..",
-    "M": "--", "N": "-.", "O": "---", "P": ".--.", "Q": "--.-", "R": ".-.",
-    "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-",
-    "Y": "-.--", "Z": "--..",
-    "0": "-----", "1": ".----", "2": "..---", "3": "...--", "4": "....-",
-    "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.",
-    ".": ".-.-.-", ",": "--..--", "?": "..--..", "/": "-..-.", "=": "-...-",
-    "-": "-....-", "'": ".----.", '"': ".-..-.", "(": "-.--.", ")": "-.--.-",
-}
-
-
-def char_elements(ch: str, dot_s: float, dash_s: float, gap_s: float):
-    code = MORSE_CODE.get(ch)
-    if code is None:
-        return []
-    elements = []
-    for i, sym in enumerate(code):
-        if i > 0:
-            elements.append((gap_s, False))
-        elements.append((dash_s if sym == "-" else dot_s, True))
-    return elements
-
-
-def _jitter(duration: float, rng, amount: float) -> float:
-    """Real keying isn't metronome-exact - nudge each element's duration by a
-    small random factor (clamped so nothing collapses to ~0 or doubles)."""
-    if amount <= 0:
-        return duration
-    factor = max(0.5, min(1.5, rng.gauss(1.0, amount)))
-    return duration * factor
 
 
 def synthesize_line(text: str, wpm: float, tone_hz: float, sr: int = SAMPLE_RATE,

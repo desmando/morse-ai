@@ -19,7 +19,6 @@ from pathlib import Path
 
 import soundfile as sf
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from paths import DATA_ROOT
 
 

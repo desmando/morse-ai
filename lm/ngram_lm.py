@@ -3,12 +3,6 @@
 Trained on the QSO corpus (contest/contact exchanges, prosigns, Q-codes) plus
 real ARRL W1AW transcripts. Uppercase-only to match the acoustic model's vocab.
 
-The LM scores how plausible each next character is given the last (order-1)
-characters of the decoded prefix so far. Combined with CTC beam search this
-lets the decoder prefer sequences that look like real ham radio text
-(valid callsign prefixes, known Q-codes, ARRL section abbreviations, RST
-values) over acoustically similar but linguistically implausible alternatives.
-
 Usage:
   python lm/ngram_lm.py --build              # train from local data, save
   python lm/ngram_lm.py --test "CQ TEST DE"  # show next-char probabilities
@@ -16,10 +10,8 @@ Usage:
 import argparse
 import json
 import math
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dataprep.build_manifest import clean_transcript
 from paths import DATA_ROOT
 
@@ -45,14 +37,18 @@ def _context(prefix: str, order: int) -> str:
 class CharNgramLM:
     """Smoothed character n-gram language model.
 
-    Stores raw counts during training, computes log-probabilities on demand.
-    Serializes to JSON so it only needs to be built once."""
+    Caches per-context totals so log_prob() is O(1) inside CTC beam search.
+    """
 
     def __init__(self, order: int = ORDER, smoothing: float = SMOOTHING):
         self.order = order
         self.smoothing = smoothing
         self._counts: dict[str, dict[str, float]] = {}
+        self._context_totals: dict[str, float] = {}
         self._vocab: set[str] = set()
+
+    def _rebuild_totals(self) -> None:
+        self._context_totals = {ctx: sum(counts.values()) for ctx, counts in self._counts.items()}
 
     def train(self, texts):
         for text in texts:
@@ -63,17 +59,20 @@ class CharNgramLM:
             for i, char in enumerate(text):
                 ctx = padded[i: i + self.order - 1]
                 self._vocab.add(char)
-                if ctx not in self._counts:
-                    self._counts[ctx] = {}
-                self._counts[ctx][char] = self._counts[ctx].get(char, 0) + 1
+                ctx_counts = self._counts.setdefault(ctx, {})
+                ctx_counts[char] = ctx_counts.get(char, 0) + 1
+        self._rebuild_totals()
 
     def log_prob(self, prefix: str, char: str) -> float:
         """Log probability of char given the tail of prefix."""
         if char not in CW_CHARS:
             return math.log(self.smoothing / (self.smoothing * len(CW_CHARS) + 1))
+        vocab_size = max(len(self._vocab), 1)
         ctx = _context(prefix, self.order)
-        counts = self._counts.get(ctx, {})
-        total = sum(counts.values()) + self.smoothing * len(self._vocab)
+        counts = self._counts.get(ctx)
+        if counts is None:
+            return math.log(1.0 / vocab_size)
+        total = self._context_totals[ctx] + self.smoothing * vocab_size
         char_count = counts.get(char, 0) + self.smoothing
         return math.log(char_count / total)
 
@@ -104,12 +103,12 @@ class CharNgramLM:
         lm = cls(order=data["order"], smoothing=data["smoothing"])
         lm._vocab = set(data["vocab"])
         lm._counts = data["counts"]
+        lm._rebuild_totals()
         return lm
 
 
 def _iter_training_texts():
-    """Yields text strings from all available local training sources."""
-    # QSO corpus — primary source: contest/contact exchanges, prosigns, Q-codes
+    """Yield text strings from all available local training sources."""
     corpus_path = DATA_ROOT / "text_corpus" / "qso_corpus.txt"
     if corpus_path.exists():
         n = 0
@@ -122,7 +121,6 @@ def _iter_training_texts():
     else:
         print(f"  warning: QSO corpus not found at {corpus_path}")
 
-    # ARRL W1AW transcripts — real on-air CW text (bulletins, code practice)
     arrl_dir = DATA_ROOT / "raw" / "arrl"
     if arrl_dir.exists():
         n = 0
@@ -149,13 +147,12 @@ def build(out_path=None, order=ORDER):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__,
-                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description="Build or test the ham-domain character n-gram LM.")
     parser.add_argument("--build", action="store_true", help="train from local data and save")
     parser.add_argument("--out", default=str(DEFAULT_LM_PATH))
     parser.add_argument("--order", type=int, default=ORDER)
     parser.add_argument("--test", default=None, metavar="PREFIX",
-                         help="show top next-character predictions given this prefix")
+                        help="show top next-character predictions given this prefix")
     args = parser.parse_args()
 
     if args.build:

@@ -1,0 +1,29 @@
+# Example station configuration for morse-ai.
+# Copy to station.toml, edit your station details, and launch with:
+#   morse-ai --config station.toml
+# Any CLI flag overrides the value set here.
+
+[station]
+my_call = "W1ABC"
+mode = "field-day"        # "field-day", "contact", or "ragchew"
+my_class = "3A"
+my_section = "ENY"
+my_name = "Mike"
+my_qth = "Chicago IL"
+my_rst = "599"
+# band = "20m"            # optional manual band for non-Icom rigs without CI-V
+
+[model]
+checkpoint = "/path/to/decoder.onnx"   # supports .onnx or .pt (vocab is embedded)
+# lm = "/path/to/ham_char_lm.json"     # optional CTC beam search LM
+lm_weight = 0.3
+beam_width = 20
+
+[hardware]
+# device = "USB Audio"
+# serial_port = "COM5"                 # or "/dev/ttyUSB0"
+key_line = "rts"                       # "rts" or "dtr"
+civ_address = "0x94"                   # Icom IC-7300 default
+# no_civ = true                        # uncomment for non-Icom rigs
+tx_wpm = 20.0
+tx_jitter = 0.08

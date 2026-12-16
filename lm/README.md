@@ -1,15 +1,16 @@
-# Contextual correction (TODO)
+# lm/
 
-Cleans up raw CTC output (`model/decoder.py`) using ham-radio text structure:
-callsigns, Q-codes (QTH, QSL, QRM...), prosigns (CQ, DE, K, KN, 73, BT), and
-common QSO phrasing. Generic English language models will mis-correct this
-text, so this needs a small model/constrained decoder trained on real ham CW
-text, not a generic spell-checker.
+Ham-radio language modeling, QSO responders, and ADIF logging:
 
-Build this after `model/train.py` has a real trained checkpoint to evaluate
-against - until then there's no decoder output to correct.
-
-Planned approach: assemble a corpus from ARRL transcripts + public Q-code/
-prosign lists + sample QSO logs, then either a small char-level seq2seq
-correction model or a constrained beam search over the acoustic model's CTC
-output using an n-gram LM built from that corpus.
+- **`ngram_lm.py`**: Smoothed character n-gram LM (`CharNgramLM`) trained on
+  the synthetic QSO corpus and ARRL W1AW transcripts for CTC beam search
+  rescoring (`--lm ham_char_lm.json`).
+- **`generate_qso_corpus.py`**: Generates synthetic contest/QSO CW traffic
+  (Sweepstakes, Field Day, State QSO Parties, NAQP, DX contests, POTA).
+- **`field_day_responder.py`**: Callsign/exchange extraction and stateless
+  ARRL Field Day response generator.
+- **`contact_responder.py`**: RST (including `5NN` cut numbers), name, QTH,
+  and sign-off extraction plus response generators for general HF contacts and
+  rag chewing.
+- **`adif_log.py`**: ADIF 3.1.7 record formatting, log appending, UDP
+  broadcasting, and duplicate-contact lookup.
