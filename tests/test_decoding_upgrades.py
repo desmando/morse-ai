@@ -8,10 +8,12 @@ from dataprep.realign_manifest import align_recording_to_char_spans
 from dataprep.synthesize_morse_audio import SAMPLE_RATE, synthesize_line
 from inference.session import OperatingSession, StationConfig
 from lm.ngram_lm import CharNgramLM, build_cw_lexicon
-from model.ctc import ctc_beam_decode, decode_window_core
+from model.ctc import ctc_beam_decode, decode_window_core, dedup_seam_chars
 from model.decoder import CWDecoder
 from model.features import MODEL_SAMPLE_RATE, detect_tone_freq, extract_features, spec_augment
+from model.train import ModelEMA, online_augment_prob_for_epoch, save_checkpoint
 from model.vocab import Vocab
+from morse import char_dot_units, estimate_wpm_from_char_times
 
 
 def test_tone_lock_ignores_stronger_adjacent_qrm():
@@ -172,3 +174,73 @@ def test_align_recording_to_char_spans():
         spans = align_recording_to_char_spans(audio, SAMPLE_RATE, "A B", model, vocab, "cpu")
     assert [ch for ch, _, _ in spans] == ["A", " ", "B"]
     assert all(0.0 <= s <= e for _, s, e in spans)
+
+
+def test_estimate_wpm_from_char_times():
+    assert char_dot_units("E") == 1
+    assert char_dot_units("T") == 3
+    assert char_dot_units("A") == 5  # dot(1) + gap(1) + dash(3)
+
+    _audio, spans = synthesize_line("CQ FD DE W1ABC K5XYZ", wpm=25.0, tone_hz=700.0)
+    char_times = [(ch, start_s) for ch, start_s, _ in spans]
+    est = estimate_wpm_from_char_times(char_times)
+    assert est is not None
+    assert abs(est - 25.0) < 0.5
+
+
+def test_dedup_seam_chars_drops_jitter_duplicate_but_keeps_real_doubles():
+    # Boundary CTC spike duplicate 28 ms apart -> dropped.
+    deduped = dedup_seam_chars(("A", 3.99), [("A", 4.018), ("B", 4.25)])
+    assert [c for c, _ in deduped] == ["B"]
+
+    # Real Morse double letter ('9' followed by '9' 300 ms later) -> kept!
+    kept = dedup_seam_chars(("9", 3.85), [("9", 4.15), (" ", 4.55)])
+    assert [c for c, _ in kept] == ["9", " "]
+
+
+def test_session_rx_wpm_display_and_match_command(tmp_path):
+    cfg = StationConfig(
+        my_call="W1ABC", mode="ragchew", tx_wpm=20.0,
+        adif_log=str(tmp_path / "qso.adi"),
+        conversation_log=str(tmp_path / "conv.jsonl"),
+        udp_log_enabled=False,
+    )
+    session = OperatingSession(cfg)
+    assert "no RX WPM" in session.handle_command("/match")[0]
+
+    session.handle_decoded_text("CQ DE K5XYZ K", rx_wpm=24.3)
+    assert "RX ~24 / TX 20 WPM" in session.status_line()
+
+    out = session.handle_command("/match")
+    assert "24 WPM" in out[0]
+    assert session.current_wpm == 24.0
+
+
+def test_ema_checkpoint_and_online_augment_curriculum(tmp_path):
+    vocab = Vocab(list(" ABC"))
+    model = CWDecoder(vocab_size=len(vocab))
+    ema = ModelEMA(model, decay=0.5)
+
+    # Perturb live model weights and step EMA once -> shadow sits halfway between old & new.
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(1.0)
+    ema.update(model)
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
+    ckpt_path = tmp_path / "decoder_ema.pt"
+    save_checkpoint(ckpt_path, model, opt, sched, None, epoch=1, vocab=vocab, ema=ema)
+
+    loaded_ema, _ = CWDecoder.from_checkpoint(ckpt_path, device="cpu", use_ema=True)
+    loaded_raw, _ = CWDecoder.from_checkpoint(ckpt_path, device="cpu", use_ema=False)
+
+    ema_param = next(loaded_ema.parameters())
+    raw_param = next(loaded_raw.parameters())
+    assert not torch.allclose(ema_param, raw_param)
+    assert torch.allclose(ema_param, next(ema.shadow.parameters()))
+
+    assert online_augment_prob_for_epoch(1, 0.0, 0.8, 5) == 0.0
+    assert online_augment_prob_for_epoch(3, 0.0, 0.8, 5) == 0.4
+    assert online_augment_prob_for_epoch(5, 0.0, 0.8, 5) == 0.8
+    assert online_augment_prob_for_epoch(20, 0.0, 0.8, 5) == 0.8

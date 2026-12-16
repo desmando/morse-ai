@@ -167,6 +167,7 @@ class OperatingSession:
         self.manual_band: str | None = config.band.lower() if config.band else None
         self.last_freq_hz: int | None = None
         self.last_tone_hz: float | None = None
+        self.last_rx_wpm: float | None = None
         self.tone_lock_hz: float | None = None
         self._tone_lock_callback = None
         self.last_rms_db: float | None = None
@@ -286,7 +287,8 @@ class OperatingSession:
 
     def handle_decoded_text(self, text: str, keyer=None,
                             tone_hz: float | None = None,
-                            rms_db: float | None = None) -> tuple[list[str], str]:
+                            rms_db: float | None = None,
+                            rx_wpm: float | None = None) -> tuple[list[str], str]:
         """Process one decoded text chunk and return (transcript_lines, suggested_response)."""
         messages: list[str] = [text]
         self.log_conversation("received", text)
@@ -297,6 +299,8 @@ class OperatingSession:
                 self.last_tone_hz = tone_hz
             if rms_db is not None:
                 self.last_rms_db = rms_db
+            if rx_wpm is not None:
+                self.last_rx_wpm = rx_wpm
 
             if "QRQ" in text_upper:
                 new_wpm = self.adjust_wpm(self.config.tx_wpm_step)
@@ -539,9 +543,15 @@ class OperatingSession:
                     self._tone_lock_callback(hz)
                 return [f"[tone lock set to {hz:.0f} Hz]"]
 
+            if cmd == "/match":
+                if self.last_rx_wpm is None:
+                    return ["[no RX WPM estimate available yet]"]
+                matched = self.set_wpm(round(self.last_rx_wpm))
+                return [f"[matched TX speed to heard station: {matched:.0f} WPM]"]
+
             if cmd == "/help":
                 return [
-                    "[commands: /band <20m|clear> | /wpm <n> | /tone <hz|auto> | "
+                    "[commands: /band <20m|clear> | /wpm <n> | /match | /tone <hz|auto> | "
                     "/mode <field-day|contact|ragchew> | /log | /clear | /stats | /civ | /help]",
                     "[hotkeys: F1=CQ F2=Exch F3=AGN F4=73 | F5/F6=WPM -/+ | Enter=send | "
                     "Esc=abort TX | Tab=switch pane | Ctrl+R=apply suggestion | Ctrl+L=log | Ctrl+X=clear | Ctrl+Q=quit]",
@@ -566,8 +576,12 @@ class OperatingSession:
             else:
                 lvl_part = f"{self.last_rms_db:.0f} dB"
             tx_part = " | TRANSMITTING (Esc to abort)" if self.is_transmitting else ""
+            wpm_part = (
+                f"RX ~{self.last_rx_wpm:.0f} / TX {self.current_wpm:.0f} WPM"
+                if self.last_rx_wpm is not None else f"{self.current_wpm:.0f} WPM"
+            )
             return (
                 f" Mode: {self.config.mode} | Working: {self.qso.summary()} | "
-                f"Band: {freq_part} | Audio: {lvl_part} / {tone_part} | {self.current_wpm:.0f} WPM | "
+                f"Band: {freq_part} | Audio: {lvl_part} / {tone_part} | {wpm_part} | "
                 f"QSOs: {self.qso_count}{tx_part} "
             )

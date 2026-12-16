@@ -56,10 +56,14 @@ def split_rows_by_source(rows: list[dict], val_fraction: float, seed: int = 0):
 
 
 class MorseClipDataset(Dataset):
-    def __init__(self, rows: list[dict], vocab: Vocab, *, use_spec_augment: bool = False):
+    def __init__(self, rows: list[dict], vocab: Vocab, *, use_spec_augment: bool = False,
+                 online_augment_prob: float = 0.0,
+                 snr_db_range: tuple[float, float] = (-3.0, 20.0)):
         self.vocab = vocab
         self.rows = rows
         self.use_spec_augment = use_spec_augment
+        self.online_augment_prob = online_augment_prob
+        self.snr_db_range = snr_db_range
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -72,6 +76,11 @@ class MorseClipDataset(Dataset):
         if audio.ndim > 1:
             audio = audio.mean(axis=1)
         audio = resample_to_model_rate(audio, sr)
+        if self.online_augment_prob > 0.0 and random.random() < self.online_augment_prob:
+            import numpy as np
+            from dataprep.augment_hf_channel import augment_clip
+
+            audio, _snr = augment_clip(audio, MODEL_SAMPLE_RATE, np.random.default_rng(), self.snr_db_range)
         features = extract_features(audio, MODEL_SAMPLE_RATE)  # (T, F)
         if self.use_spec_augment:
             features = spec_augment(features)
@@ -137,12 +146,13 @@ class CWDecoder(nn.Module):
 
     @classmethod
     def from_checkpoint(cls, checkpoint_path: str | Path, device: str = "cpu",
-                        vocab_path: str | Path | None = None) -> tuple["CWDecoder", Vocab]:
+                        vocab_path: str | Path | None = None,
+                        use_ema: bool = True) -> tuple["CWDecoder", Vocab]:
         """Load a CWDecoder and its Vocab from a saved .pt checkpoint.
 
         Reads vocab_chars embedded in the checkpoint by default so end-users
-        don't need to maintain a separate vocab.txt file. Pass vocab_path to
-        override or load legacy checkpoints that predate embedded vocabs.
+        don't need to maintain a separate vocab.txt file. When `use_ema=True`
+        and the checkpoint includes `ema_state`, loads the smoother EMA weights.
         """
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         if vocab_path is not None:
@@ -153,7 +163,8 @@ class CWDecoder(nn.Module):
             vocab = Vocab.from_file(DATA_ROOT / "manifests" / "vocab.txt")
 
         model = cls(vocab_size=len(vocab))
-        model.load_state_dict(ckpt["model_state"])
+        state = ckpt["ema_state"] if (use_ema and ckpt.get("ema_state")) else ckpt["model_state"]
+        model.load_state_dict(state)
         model.to(device)
         model.eval()
         return model, vocab

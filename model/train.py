@@ -1,10 +1,15 @@
 """Train the CW acoustic decoder (CNN-BiLSTM-CTC).
 
+Supports optional on-the-fly HF channel augmentation with smooth per-epoch
+curriculum ramping (--online-augment), SpecAugment (--spec-augment), dropout
+(--dropout), AdamW, and EMA shadow weights (--ema-decay).
+
 Usage:
   python model/train.py --epochs 30
   python model/train.py --manifest <path> --dry-run
 """
 import argparse
+import copy
 import json
 import time
 from pathlib import Path
@@ -26,6 +31,38 @@ from model.vocab import Vocab
 from paths import DATA_ROOT
 
 
+class ModelEMA:
+    """Exponential Moving Average of model weights for smoother CTC generalization."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999):
+        self.decay = decay
+        self.shadow = copy.deepcopy(model).eval()
+        for p in self.shadow.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        for ema_p, p in zip(self.shadow.parameters(), model.parameters(), strict=True):
+            ema_p.mul_(self.decay).add_(p, alpha=1.0 - self.decay)
+        for ema_b, b in zip(self.shadow.buffers(), model.buffers(), strict=True):
+            ema_b.copy_(b)
+
+    def state_dict(self):
+        return self.shadow.state_dict()
+
+    def load_state_dict(self, state_dict) -> None:
+        self.shadow.load_state_dict(state_dict)
+
+
+def online_augment_prob_for_epoch(epoch: int, start_prob: float, end_prob: float,
+                                  ramp_epochs: int) -> float:
+    """Linearly ramp on-the-fly HF augmentation probability from start_prob to end_prob."""
+    if ramp_epochs <= 1:
+        return end_prob
+    progress = min(1.0, max(0.0, (epoch - 1) / (ramp_epochs - 1)))
+    return start_prob + progress * (end_prob - start_prob)
+
+
 def write_run_status(checkpoint_dir: Path, status: str, epoch: int, reason: str) -> None:
     """Write structured status for orchestrators (converged/diverged/stopped_manually/epochs_reached)."""
     with open(checkpoint_dir / "RUN_STATUS.json", "w", encoding="utf-8") as f:
@@ -33,9 +70,10 @@ def write_run_status(checkpoint_dir: Path, status: str, epoch: int, reason: str)
 
 
 def save_checkpoint(path: Path, model: CWDecoder, optimizer, scheduler, plateau_scheduler,
-                    epoch: int, vocab: Vocab) -> None:
+                    epoch: int, vocab: Vocab, ema: ModelEMA | None = None) -> None:
     torch.save({
         "model_state": model.state_dict(),
+        "ema_state": ema.state_dict() if ema is not None else None,
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict(),
         "plateau_scheduler_state": plateau_scheduler.state_dict() if plateau_scheduler else None,
@@ -46,6 +84,7 @@ def save_checkpoint(path: Path, model: CWDecoder, optimizer, scheduler, plateau_
 
 def train_one_epoch(model: CWDecoder, loader: DataLoader, optimizer, scheduler, ctc_loss,
                     device: str, epoch: int, *, grad_clip: float, warmup_steps: int,
+                    ema: ModelEMA | None = None,
                     max_steps: int | None = None, vocab: Vocab | None = None) -> tuple[float, int]:
     """Run one training epoch (or `max_steps` batches for --dry-run). Returns (avg_loss, n_skipped)."""
     model.train()
@@ -67,6 +106,8 @@ def train_one_epoch(model: CWDecoder, loader: DataLoader, optimizer, scheduler, 
         if grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
+        if ema is not None:
+            ema.update(model)
         if scheduler.last_epoch < warmup_steps:
             scheduler.step()  # warmup only; ReduceLROnPlateau takes over afterward
 
@@ -131,6 +172,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="dropout on BiLSTM/output head during training (e.g. 0.15)")
     parser.add_argument("--spec-augment", action="store_true",
                         help="apply random time/frequency SpecAugment masking to training spectrograms")
+    parser.add_argument("--ema-decay", type=float, default=0.0,
+                        help="EMA weight decay (e.g. 0.999) to smooth single-epoch CER spikes (0 = disabled)")
+    parser.add_argument("--online-augment", action="store_true",
+                        help="apply HF channel augmentation on-the-fly during training instead of pre-rendered WAVs")
+    parser.add_argument("--augment-prob-start", type=float, default=0.0,
+                        help="starting probability for --online-augment at epoch 1")
+    parser.add_argument("--augment-prob-end", type=float, default=0.85,
+                        help="final probability for --online-augment after --augment-ramp-epochs")
+    parser.add_argument("--augment-ramp-epochs", type=int, default=40,
+                        help="epochs over which to smoothly ramp --online-augment probability")
+    parser.add_argument("--snr-db-range", default="-3,20",
+                        help="min,max SNR in dB for --online-augment")
     parser.add_argument("--warmup-steps", type=int, default=1000, help="linear LR warmup steps (0 to disable)")
     parser.add_argument("--grad-clip", type=float, default=5.0, help="max gradient norm (0 to disable)")
     parser.add_argument("--lr-decay-factor", type=float, default=0.5, help="plateau LR multiplier (0 to disable)")
@@ -162,7 +215,13 @@ def main():
     vocab = Vocab.from_file(args.vocab)
     rows = load_manifest_rows(args.manifest)
     train_rows, val_rows = split_rows_by_source(rows, 0 if args.dry_run else args.val_fraction, args.seed)
-    dataset = MorseClipDataset(train_rows, vocab, use_spec_augment=args.spec_augment)
+    snr_lo, snr_hi = (float(x) for x in args.snr_db_range.split(","))
+    dataset = MorseClipDataset(
+        train_rows, vocab,
+        use_spec_augment=args.spec_augment,
+        online_augment_prob=args.augment_prob_start if args.online_augment else 0.0,
+        snr_db_range=(snr_lo, snr_hi),
+    )
     print(f"dataset: {len(dataset)} train clips, {len(val_rows)} held-out val clips, "
           f"vocab size {len(vocab)} (incl. blank)")
 
@@ -177,6 +236,7 @@ def main():
     )
 
     model = CWDecoder(vocab_size=len(vocab), dropout=args.dropout).to(device)
+    ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0 else None
     opt_cls = torch.optim.AdamW if args.optimizer == "adamw" else torch.optim.Adam
     optimizer = opt_cls(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     ctc_loss = torch.nn.CTCLoss(blank=0, zero_infinity=True)
@@ -198,8 +258,12 @@ def main():
         ckpt = torch.load(args.resume_from, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state"])
         if args.reset_optimizer:
+            if ema is not None:
+                ema = ModelEMA(model, decay=args.ema_decay)
             print(f"resumed from {args.resume_from} (weights only; optimizer/schedulers reset, epoch=1)")
         else:
+            if ema is not None and ckpt.get("ema_state"):
+                ema.load_state_dict(ckpt["ema_state"])
             if "optimizer_state" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer_state"])
             if "scheduler_state" in ckpt:
@@ -223,10 +287,14 @@ def main():
     floor_bad_epochs = 0
 
     for epoch in range(start_epoch, args.epochs + 1):
+        if args.online_augment:
+            dataset.online_augment_prob = online_augment_prob_for_epoch(
+                epoch, args.augment_prob_start, args.augment_prob_end, args.augment_ramp_epochs,
+            )
         epoch_start = time.time()
         avg_loss, n_skipped = train_one_epoch(
             model, loader, optimizer, scheduler, ctc_loss, device, epoch,
-            grad_clip=args.grad_clip, warmup_steps=args.warmup_steps,
+            grad_clip=args.grad_clip, warmup_steps=args.warmup_steps, ema=ema,
         )
         elapsed = time.time() - epoch_start
 
@@ -235,8 +303,9 @@ def main():
         avg_val_loss = None
         decode_examples: list[tuple[str, str]] = []
         if val_loader is not None:
+            eval_model = ema.shadow if ema is not None else model
             avg_val_loss, decode_cer, decode_examples = validate_one_epoch(
-                model, val_loader, ctc_loss, vocab, device, args.decode_check_clips,
+                eval_model, val_loader, ctc_loss, vocab, device, args.decode_check_clips,
             )
             val_msg = f"  val_loss={avg_val_loss:.3f}"
             if plateau_scheduler is not None:
@@ -244,13 +313,14 @@ def main():
             if decode_cer is not None:
                 val_msg += f"  decode_cer={decode_cer:.3f}"
 
+        aug_msg = f"  aug_p={dataset.online_augment_prob:.2f}" if args.online_augment else ""
         skip_msg = f"  skipped={n_skipped}" if n_skipped else ""
         cur_lr = optimizer.param_groups[0]["lr"]
         print(f"epoch {epoch}/{args.epochs}  avg_loss={avg_loss:.3f}{val_msg}  "
-              f"lr={cur_lr:.2e}{skip_msg}  ({elapsed:.1f}s)")
+              f"lr={cur_lr:.2e}{aug_msg}{skip_msg}  ({elapsed:.1f}s)")
 
         save_checkpoint(checkpoint_dir / f"decoder_epoch{epoch:03d}.pt",
-                        model, optimizer, scheduler, plateau_scheduler, epoch, vocab)
+                        model, optimizer, scheduler, plateau_scheduler, epoch, vocab, ema=ema)
 
         if decode_cer is not None and args.decode_check_threshold > 0 and decode_cer > args.decode_check_threshold:
             print(f"  WARNING: decode CER {decode_cer:.3f} exceeds --decode-check-threshold "

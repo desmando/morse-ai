@@ -157,11 +157,13 @@ morse-ai --fake-decode --mode contact \
 - **Slash commands** (typed in the response box, never keyed over CW):
   - `/band 20m` (or `/band clear`) — set manual band for non-Icom rigs
   - `/wpm 22` — set transmit WPM directly
+  - `/match` — match your TX WPM to the heard station's estimated RX WPM
+  - `/tone 650` (or `/tone auto`) — lock/unlock CW pitch tracking live
   - `/mode field-day|contact|ragchew` — switch operating mode live
   - `/log` — log current QSO immediately
   - `/clear` — clear current QSO state
   - `/stats` — show total QSOs, per-band unique counts, WPM, and CI-V state
-  - `/civ` — re-enable / retry CI-V frequency polling
+  - `/civ` (or `/rig`) — re-enable / retry frequency polling
   - `/help` — show commands and hotkeys
 
 ## Frequency polling (Icom CI-V & Hamlib `rigctld`)

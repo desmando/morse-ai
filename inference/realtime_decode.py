@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from model.ctc import decode_window_core
+from model.ctc import decode_window_core, dedup_seam_chars
 from model.features import MODEL_SAMPLE_RATE, resample_to_model_rate
 from model.vocab import Vocab
 from paths import DATA_ROOT
@@ -125,10 +125,12 @@ class StreamDecoder:
         self._has_signal_in_buf = False
         self._trailing_silence_samples = 0
         self._prefix_tail = ""
+        self._last_emitted_char: tuple[str, float] | None = None
         self.buf = np.zeros(0, dtype=np.float32)
         self.stream_pos_samples = 0
         self.is_first = True
         self.last_tone_hz: float | None = None
+        self.last_rx_wpm: float | None = None
         self.last_rms_db: float | None = None
         self.noise_floor_db: float | None = None
 
@@ -144,6 +146,14 @@ class StreamDecoder:
             # Drift upward slowly so sustained band noise adjusts without CW bursts raising it.
             self.noise_floor_db = 0.98 * self.noise_floor_db + 0.02 * chunk_db
         return self.noise_floor_db + self.adaptive_silence_margin_db
+
+    def _update_rx_wpm(self, est_wpm: float | None) -> None:
+        if est_wpm is None:
+            return
+        if self.last_rx_wpm is None:
+            self.last_rx_wpm = est_wpm
+        else:
+            self.last_rx_wpm = 0.6 * self.last_rx_wpm + 0.4 * est_wpm
 
     def feed(self, chunk: np.ndarray) -> str:
         chunk = np.asarray(chunk, dtype=np.float32)
@@ -166,18 +176,23 @@ class StreamDecoder:
             window_abs_start = self.stream_pos_samples / self.sr
             core_start = 0.0 if self.is_first else window_abs_start + self.guard_seconds
             core_end = window_abs_start + self.guard_seconds + self.stride_seconds
-            text, tone_hz = decode_window_core(
+            core_chars, tone_hz, est_wpm = decode_window_core(
                 window_audio, window_abs_start, core_start, core_end,
                 self.model, self.vocab, self.torch_device, self.sr,
                 lm=self.lm, lm_weight=self.lm_weight,
                 beam_width=self.beam_width, top_k=self.top_k,
-                return_tone_freq=True,
+                return_details=True,
                 tone_hz=self.tone_hz, tone_lock_bw_hz=self.tone_lock_bw_hz,
                 min_tone_snr_db=self.min_tone_snr_db, lm_beta=self.lm_beta,
                 initial_prefix=self._prefix_tail,
                 lexicon=self.lexicon, lexicon_bonus=self.lexicon_bonus,
             )
             self.last_tone_hz = tone_hz
+            self._update_rx_wpm(est_wpm)
+            core_chars = dedup_seam_chars(self._last_emitted_char, core_chars)
+            if core_chars:
+                self._last_emitted_char = core_chars[-1]
+            text = "".join(ch for ch, _ in core_chars)
             if text:
                 self._prefix_tail = (self._prefix_tail + text)[-16:]
             pieces.append(text)
@@ -197,6 +212,7 @@ class StreamDecoder:
                 pieces.append(flushed)
             self.is_first = True
             self.stream_pos_samples = 0
+            self._last_emitted_char = None
 
         return "".join(pieces)
 
@@ -225,18 +241,23 @@ class StreamDecoder:
         window_abs_start = self.stream_pos_samples / self.sr
         core_start = 0.0 if self.is_first else window_abs_start + self.guard_seconds
         core_end = window_abs_start + len(self.buf) / self.sr
-        text, tone_hz = decode_window_core(
+        core_chars, tone_hz, est_wpm = decode_window_core(
             self.buf, window_abs_start, core_start, core_end,
             self.model, self.vocab, self.torch_device, self.sr,
             lm=self.lm, lm_weight=self.lm_weight,
             beam_width=self.beam_width, top_k=self.top_k,
-            return_tone_freq=True,
+            return_details=True,
             tone_hz=self.tone_hz, tone_lock_bw_hz=self.tone_lock_bw_hz,
             min_tone_snr_db=self.min_tone_snr_db, lm_beta=self.lm_beta,
             initial_prefix=self._prefix_tail,
             lexicon=self.lexicon, lexicon_bonus=self.lexicon_bonus,
         )
         self.last_tone_hz = tone_hz
+        self._update_rx_wpm(est_wpm)
+        core_chars = dedup_seam_chars(self._last_emitted_char, core_chars)
+        if core_chars:
+            self._last_emitted_char = core_chars[-1]
+        text = "".join(ch for ch, _ in core_chars)
         if text:
             self._prefix_tail = (self._prefix_tail + text)[-16:]
         self.buf = np.zeros(0, dtype=np.float32)

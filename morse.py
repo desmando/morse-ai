@@ -62,3 +62,50 @@ def text_to_key_elements(text: str, wpm: float, timing_jitter: float = 0.0,
             elements.append((jitter_duration(inter_word_gap_s, rng, timing_jitter), False))
 
     return elements
+
+
+def char_dot_units(ch: str) -> int:
+    """Return the standard Morse duration of `ch` in dot units (excluding inter-char gap)."""
+    code = MORSE_CODE.get(ch.upper())
+    if not code:
+        return 0
+    return sum(3 if sym == "-" else 1 for sym in code) + (len(code) - 1)
+
+
+def estimate_wpm_from_char_times(chars_with_time: list[tuple[str, float]],
+                                 min_chars: int = 4) -> float | None:
+    """Estimate CW speed (WPM) from character start timestamps [(char, t_sec), ...].
+
+    Uses standard PARIS timing (1 dot = 1.2 / WPM seconds). Computes per-pair
+    inter-character dot units across consecutive non-space characters (ignoring
+    long pauses > 1.5s that indicate manual breaks or silence) and takes the
+    median WPM for robustness against CTC frame jitter and Farnsworth gaps.
+    """
+    if len(chars_with_time) < min_chars:
+        return None
+
+    estimates: list[float] = []
+    for i in range(len(chars_with_time) - 1):
+        ch, t0 = chars_with_time[i]
+        next_ch, t1 = chars_with_time[i + 1]
+        dt = t1 - t0
+        if ch == " " or dt <= 0.04 or dt > 1.5:
+            continue
+        dots = char_dot_units(ch)
+        if dots <= 0:
+            continue
+        # Time from start of `ch` to start of `next_ch` = char_dots + inter-char gap (3 dots).
+        # If the next symbol is a space token, skip (space timestamp is less consistent).
+        if next_ch == " ":
+            continue
+        wpm = 1.2 * (dots + 3) / dt
+        if 4.0 <= wpm <= 60.0:
+            estimates.append(wpm)
+
+    if len(estimates) < max(2, min_chars - 2):
+        return None
+    estimates.sort()
+    mid = len(estimates) // 2
+    if len(estimates) % 2 == 1:
+        return estimates[mid]
+    return 0.5 * (estimates[mid - 1] + estimates[mid])

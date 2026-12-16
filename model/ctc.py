@@ -10,6 +10,26 @@ import numpy as np
 
 from model.features import HOP_SAMPLES, extract_features
 from model.vocab import Vocab
+from morse import estimate_wpm_from_char_times
+
+# Maximum absolute timestamp separation (seconds) for treating identical
+# boundary characters across adjacent sliding windows as a CTC spike duplicate.
+# Even at 40 WPM, two real consecutive 'E's are >= 120 ms apart (4 * 30 ms),
+# so 45 ms catches ±2-frame boundary jitter without ever dropping real doubles (599, 5NN, EE).
+SEAM_DEDUP_MAX_GAP_S = 0.045
+
+
+def dedup_seam_chars(prev_last: tuple[str, float] | None,
+                     current_chars: list[tuple[str, float]],
+                     max_gap_s: float = SEAM_DEDUP_MAX_GAP_S) -> list[tuple[str, float]]:
+    """Drop a leading boundary duplicate if it matches the previous window's last char within `max_gap_s`."""
+    if prev_last is None or not current_chars:
+        return current_chars
+    prev_ch, prev_t = prev_last
+    cur_ch, cur_t = current_chars[0]
+    if cur_ch == prev_ch and abs(cur_t - prev_t) <= max_gap_s:
+        return current_chars[1:]
+    return current_chars
 
 
 def _to_numpy(arr) -> np.ndarray:
@@ -220,6 +240,7 @@ def decode_window_core(window_audio, window_abs_start: float, core_start: float,
                         model, vocab: Vocab, device: str, sr: int,
                         lm=None, lm_weight: float = 0.3, beam_width: int = 20,
                         top_k: int = 15, *, return_tone_freq: bool = False,
+                        return_details: bool = False,
                         tone_hz: float | None = None, tone_lock_bw_hz: float = 150.0,
                         min_tone_snr_db: float | None = None,
                         lm_beta: float = 0.0, initial_prefix: str = "",
@@ -229,6 +250,7 @@ def decode_window_core(window_audio, window_abs_start: float, core_start: float,
     When `min_tone_snr_db` is set and the detected tone does not exceed the
     surrounding passband noise floor by that many dB, returns "" without
     running the acoustic model (preventing phantom static hallucinations).
+    Pass `return_details=True` to receive `(core_chars_abs_time, detected_tone, est_wpm)`.
     """
     hop_seconds = HOP_SAMPLES / sr
     features, detected_tone, tone_snr_db = extract_features(
@@ -236,6 +258,8 @@ def decode_window_core(window_audio, window_abs_start: float, core_start: float,
         return_tone_freq=True, return_tone_snr=True,
     )
     if min_tone_snr_db is not None and tone_snr_db < min_tone_snr_db:
+        if return_details:
+            return [], detected_tone, None
         return ("", detected_tone) if return_tone_freq else ""
 
     log_probs_np = _run_inference(model, features, device)  # (T, vocab_size)
@@ -248,9 +272,13 @@ def decode_window_core(window_audio, window_abs_start: float, core_start: float,
             lexicon=lexicon, lexicon_bonus=lexicon_bonus,
         )
         if not text:
+            if return_details:
+                return [], detected_tone, None
             return ("", detected_tone) if return_tone_freq else ""
         target_indices = [vocab.char_to_idx[c] for c in text if c in vocab.char_to_idx]
         if not target_indices:
+            if return_details:
+                return [], detected_tone, None
             return ("", detected_tone) if return_tone_freq else ""
         spans = ctc_forced_align(log_probs_np, target_indices)
         chars_with_time = []
@@ -266,8 +294,16 @@ def decode_window_core(window_audio, window_abs_start: float, core_start: float,
         chars_with_time = ctc_greedy_decode_with_times(
             log_probs_np[np.newaxis, :, :], vocab, hop_seconds)[0]
 
-    decoded = "".join(ch for ch, t in chars_with_time
-                      if core_start <= window_abs_start + t < core_end)
+    est_wpm = estimate_wpm_from_char_times(chars_with_time)
+    core_chars = [
+        (ch, window_abs_start + t)
+        for ch, t in chars_with_time
+        if core_start <= window_abs_start + t < core_end
+    ]
+    if return_details:
+        return core_chars, detected_tone, est_wpm
+
+    decoded = "".join(ch for ch, _ in core_chars)
     if return_tone_freq:
         return decoded, detected_tone
     return decoded
@@ -289,6 +325,7 @@ def decode_stream(audio, sr: int, model, vocab: Vocab, device: str,
 
     pieces: list[str] = []
     prefix_tail = ""
+    prev_last: tuple[str, float] | None = None
     window_start_sample = 0
     while window_start_sample < n_samples:
         window_end_sample = min(window_start_sample + window_samples, n_samples)
@@ -299,14 +336,19 @@ def decode_stream(audio, sr: int, model, vocab: Vocab, device: str,
         core_start = 0.0 if is_first else window_abs_start + guard_seconds
         core_end = total_seconds if is_last else window_abs_start + guard_seconds + stride_seconds
 
-        piece = decode_window_core(
+        core_chars, _tone, _wpm = decode_window_core(
             audio[window_start_sample:window_end_sample], window_abs_start,
             core_start, core_end, model, vocab, device, sr,
             lm=lm, lm_weight=lm_weight, beam_width=beam_width, top_k=top_k,
+            return_details=True,
             tone_hz=tone_hz, tone_lock_bw_hz=tone_lock_bw_hz,
             min_tone_snr_db=min_tone_snr_db, lm_beta=lm_beta,
             initial_prefix=prefix_tail, lexicon=lexicon, lexicon_bonus=lexicon_bonus,
         )
+        core_chars = dedup_seam_chars(prev_last, core_chars)
+        if core_chars:
+            prev_last = core_chars[-1]
+        piece = "".join(ch for ch, _ in core_chars)
         pieces.append(piece)
         if piece:
             prefix_tail = (prefix_tail + piece)[-16:]

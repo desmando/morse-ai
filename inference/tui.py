@@ -351,9 +351,9 @@ class OperatingConsole:
         self._call_on_ui(_update)
 
     def handle_decoded_text(self, text: str, tone_hz: float | None = None,
-                            rms_db: float | None = None) -> None:
+                            rms_db: float | None = None, rx_wpm: float | None = None) -> None:
         messages, suggestion = self.session.handle_decoded_text(
-            text, keyer=self.keyer, tone_hz=tone_hz, rms_db=rms_db,
+            text, keyer=self.keyer, tone_hz=tone_hz, rms_db=rms_db, rx_wpm=rx_wpm,
         )
 
         def _update():
@@ -686,6 +686,7 @@ def main():
                 if text:
                     console.handle_decoded_text(
                         text, tone_hz=decoder.last_tone_hz, rms_db=decoder.last_rms_db,
+                        rx_wpm=decoder.last_rx_wpm,
                     )
             if args.audio_file:
                 console.append_line(f"[finished replaying {args.audio_file}]")
