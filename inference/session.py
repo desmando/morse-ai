@@ -64,6 +64,7 @@ def render_station_toml(values: dict[str, Any]) -> str:
     model_keys = ["checkpoint", "lm", "lm_weight", "lm_beta", "lexicon_bonus", "beam_width"]
     hw_keys = [
         "device", "serial_port", "key_line", "civ_address", "no_civ", "rigctld",
+        "tci", "tci_rx", "tci_rx_only",
         "tx_wpm", "tx_jitter", "tone_hz", "tone_lock_bw", "min_tone_snr_db",
         "silence_flush", "silence_margin_db", "live_preview",
     ]

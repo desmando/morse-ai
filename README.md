@@ -39,11 +39,12 @@ pip install -e .
 pip install torch --index-url https://download.pytorch.org/whl/cpu   # or cu124 for NVIDIA GPU
 ```
 
-Installing with `pip install -e .` registers four CLI commands:
+Installing with `pip install -e .` registers five CLI commands:
 - `morse-ai` — full operating console (`inference/tui.py`)
 - `morse-decode` — standalone streaming CW decoder (`inference/realtime_decode.py`)
 - `morse-fcc-sync` — download/index the FCC active US callsign database (`inference/fcc_uls.py`)
 - `morse-log` — summarize ADIF logs and export ARRL Field Day Cabrillo 3.0 (`lm/adif_log.py`)
+- `morse-capture-tci` — capture real off-air HF CW audio + NCDXF/W1AW manifests via RHR LocalMate / TCI (`dataprep/capture_tci.py`)
 
 ## Get the model
 
@@ -177,6 +178,24 @@ operating frequency via either:
 On rigs without either, pass `--no-civ` and optionally `--band 20m` (or `/band 20m`).
 If frequency polling times out, auto-polling pauses automatically so decoding isn't
 stalled, and QSOs still log cleanly to ADIF.
+
+## RemoteHamRadio (LocalMate / TCI) live operating & real-data capture
+
+Install the optional `websockets` extra (`pip install -e ".[tci]"`), enable **TCI**
+in RHR LocalMate (`Tools → Integrations → TCI`, default `ws://127.0.0.1:40001`),
+and connect directly without virtual soundcards or COM ports:
+
+```bash
+# Live operating over RHR LocalMate (RX audio + VFO freq + CW keying)
+morse-ai --checkpoint /path/to/model.onnx --tci ws://127.0.0.1:40001 \
+    --my-call W1ABC --my-class 3A --my-section ENY
+
+# Capture auto-labeled real-HF NCDXF/IARU beacon clips (10s UTC slots, 22 WPM)
+morse-capture-tci --ncdxf --band 20m --duration 180
+
+# Capture a scheduled W1AW CW broadcast over real HF propagation
+morse-capture-tci --tune-w1aw 40m --duration 600 --segment-seconds 60
+```
 
 ## Log summary & Cabrillo export
 

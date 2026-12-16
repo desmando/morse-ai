@@ -331,6 +331,29 @@ def iter_audio_file_stream(audio_path: str | Path, decoder: StreamDecoder,
         yield tail
 
 
+def iter_tci_stream(tci_client, decoder: StreamDecoder,
+                    on_preview: Callable[[str], None] | None = None,
+                    preview_interval_seconds: float = 1.0):
+    """Stream 8 kHz RX audio chunks from a connected TCIClient through `decoder`."""
+    last_preview_t = time.monotonic()
+    for chunk in tci_client.iter_audio_chunks(timeout=0.5):
+        text = decoder.feed(chunk)
+        if text:
+            if on_preview is not None:
+                on_preview("")
+                last_preview_t = time.monotonic()
+            yield text
+        elif on_preview is not None and (time.monotonic() - last_preview_t) >= preview_interval_seconds:
+            on_preview(decoder.peek_preview())
+            last_preview_t = time.monotonic()
+
+    tail = decoder.flush()
+    if on_preview is not None:
+        on_preview("")
+    if tail:
+        yield tail
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Real-time CW audio decoder from an input device or recorded audio file (.pt or .onnx)."
@@ -339,6 +362,9 @@ def main():
     parser.add_argument("--vocab", default=None,
                         help="optional vocab.txt override (normally read from checkpoint/ONNX metadata)")
     parser.add_argument("--device", default=None, help="input device name or index (see --list-devices)")
+    parser.add_argument("--tci", default=None, metavar="WS_URL",
+                        help="connect to a TCI WebSocket server (e.g. ws://127.0.0.1:40001 for RHR LocalMate)")
+    parser.add_argument("--tci-rx", type=int, default=0, help="TCI receiver index (default: 0)")
     parser.add_argument("--audio-file", default=None,
                         help="replay a recorded .wav/.mp3/.flac file instead of capturing live audio")
     parser.add_argument("--realtime-replay", action="store_true",
@@ -409,6 +435,20 @@ def main():
         for text in iter_audio_file_stream(args.audio_file, decoder, realtime=args.realtime_replay):
             print(text, end="", flush=True)
         print()
+        return
+
+    if args.tci:
+        from inference.tci_client import TCIClient
+
+        print(f"Connecting to TCI server {args.tci} (rx={args.tci_rx}, Ctrl+C to stop) ...")
+        with TCIClient(url=args.tci, receiver=args.tci_rx, enable_audio=True, allow_tx=False) as client:
+            try:
+                for text in iter_tci_stream(client, decoder):
+                    if text:
+                        print(text, end="", flush=True)
+            except KeyboardInterrupt:
+                print(decoder.flush(), end="", flush=True)
+                print("\nstopped.")
         return
 
     import sounddevice as sd

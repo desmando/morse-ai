@@ -21,13 +21,15 @@ dependencies = [
 [project.optional-dependencies]
 onnx = ["onnxruntime"]
 export = ["onnx", "onnxruntime"]
-dev = ["pytest", "ruff"]
+tci = ["websockets"]
+dev = ["pytest", "ruff", "websockets"]
 
 [project.scripts]
 morse-ai = "inference.tui:main"
 morse-decode = "inference.realtime_decode:main"
 morse-fcc-sync = "inference.fcc_uls:main"
 morse-log = "lm.adif_log:main"
+morse-capture-tci = "dataprep.capture_tci:main"
 
 [tool.setuptools]
 py-modules = ["morse", "paths"]

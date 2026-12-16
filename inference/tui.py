@@ -30,6 +30,7 @@ from inference.realtime_decode import (
     StreamDecoder,
     iter_audio_file_stream,
     iter_decoded_stream,
+    iter_tci_stream,
     load_model,
     parse_device,
 )
@@ -476,6 +477,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-civ", action="store_true", help="disable Icom CI-V frequency polling")
     parser.add_argument("--rigctld", default=None, metavar="HOST[:PORT]",
                         help="Hamlib rigctld address (e.g. 127.0.0.1:4532) for rig-agnostic frequency polling")
+    parser.add_argument("--tci", default=None, metavar="WS_URL",
+                        help="TCI WebSocket server (e.g. ws://127.0.0.1:40001 for RHR LocalMate: audio + VFO + CW)")
+    parser.add_argument("--tci-rx", type=int, default=0, help="TCI receiver index (default: 0)")
+    parser.add_argument("--tci-rx-only", action="store_true",
+                        help="with --tci, disable CW macro transmit (listen + VFO + log only)")
     parser.add_argument("--cat-dry-run", action="store_true",
                         help="log key-down/up transitions to the transcript without opening the serial port")
     parser.add_argument("--mode", default="field-day", choices=list(VALID_MODES))
@@ -564,6 +570,7 @@ def main():
     if args.list_devices or args.list_ports:
         return
 
+    tci_client = None
     if args.fake_decode:
         model, vocab, device, device_name, lm = None, None, None, "FAKE (manual injection)", None
     else:
@@ -572,7 +579,18 @@ def main():
         if args.lm:
             from lm.ngram_lm import CharNgramLM
             lm = CharNgramLM.load(args.lm)
-        if args.audio_file:
+        if args.tci:
+            from inference.tci_client import TCIClient
+
+            try:
+                tci_client = TCIClient(
+                    url=args.tci, receiver=args.tci_rx, enable_audio=True, allow_tx=not args.tci_rx_only,
+                ).connect()
+            except Exception as exc:
+                sys.exit(f"Failed to connect to TCI server {args.tci}: {exc}")
+            device = None
+            device_name = f"TCI: {args.tci}"
+        elif args.audio_file:
             device = None
             device_name = f"FILE: {args.audio_file}"
         elif args.device is not None:
@@ -583,7 +601,9 @@ def main():
         else:
             device, device_name = prompt_audio_device()
 
-    if args.serial_port is not None:
+    if args.tci and args.serial_port is None:
+        serial_port, serial_settings = None, None
+    elif args.serial_port is not None:
         serial_port = args.serial_port
         serial_settings = {
             "baudrate": args.baud_rate,
@@ -629,6 +649,8 @@ def main():
     if args.rigctld:
         rig_host, rig_port = parse_host_port(args.rigctld)
         freq_reader = RigctldClient(host=rig_host, port=rig_port)
+    elif tci_client is not None:
+        freq_reader = tci_client
 
     session = OperatingSession(config, active_callsigns=active_callsigns, freq_reader=freq_reader)
     session.tone_lock_hz = args.tone_hz
@@ -662,6 +684,8 @@ def main():
             console.keyer = keyer
         except Exception as exc:
             sys.exit(f"Failed to open {serial_port} for CAT control: {exc}")
+    elif tci_client is not None and not args.tci_rx_only:
+        console.keyer = tci_client
 
     def decode_worker():
         decoder = StreamDecoder(
@@ -678,10 +702,14 @@ def main():
         session._tone_lock_callback = lambda hz: setattr(decoder, "tone_hz", hz)
         on_preview = console.set_preview if args.live_preview else None
         try:
-            stream = (
-                iter_audio_file_stream(args.audio_file, decoder, realtime=args.realtime_replay, on_preview=on_preview)
-                if args.audio_file else iter_decoded_stream(device, decoder, on_preview=on_preview)
-            )
+            if tci_client is not None:
+                stream = iter_tci_stream(tci_client, decoder, on_preview=on_preview)
+            elif args.audio_file:
+                stream = iter_audio_file_stream(
+                    args.audio_file, decoder, realtime=args.realtime_replay, on_preview=on_preview,
+                )
+            else:
+                stream = iter_decoded_stream(device, decoder, on_preview=on_preview)
             for text in stream:
                 if text:
                     console.handle_decoded_text(
@@ -703,6 +731,8 @@ def main():
     finally:
         if keyer:
             keyer.close()
+        if tci_client:
+            tci_client.close()
 
 
 if __name__ == "__main__":
