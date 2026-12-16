@@ -15,7 +15,6 @@ import sys
 import threading
 
 import serial.tools.list_ports
-import sounddevice as sd
 from prompt_toolkit import Application
 from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding import KeyBindings
@@ -54,6 +53,8 @@ MAX_TRANSCRIPT_LINES = 1000
 
 
 def prompt_audio_device():
+    import sounddevice as sd
+
     devices = sd.query_devices()
     choices = [(i, f"{i}: {d['name']}") for i, d in enumerate(devices) if d["max_input_channels"] > 0]
     if not choices:
@@ -155,6 +156,8 @@ def run_init_config_wizard(out_path: str) -> None:
 
     print("\nAvailable audio devices:")
     try:
+        import sounddevice as sd
+
         for i, d in enumerate(sd.query_devices()):
             if d["max_input_channels"] > 0:
                 print(f"  {i}: {d['name']}")
@@ -543,6 +546,8 @@ def main():
         return
 
     if args.list_devices:
+        import sounddevice as sd
+
         print(sd.query_devices())
     if args.list_ports:
         print(list_serial_ports_text())
@@ -561,6 +566,8 @@ def main():
             device = None
             device_name = f"FILE: {args.audio_file}"
         elif args.device is not None:
+            import sounddevice as sd
+
             device = parse_device(args.device)
             device_name = sd.query_devices(device, "input")["name"]
         else:

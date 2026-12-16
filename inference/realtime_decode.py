@@ -13,7 +13,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 
 from model.ctc import decode_window_core
@@ -224,6 +223,8 @@ def iter_decoded_stream(device, decoder: StreamDecoder,
                         on_preview: Callable[[str], None] | None = None,
                         preview_interval_seconds: float = 1.0):
     """Capture audio from `device` and yield newly decoded text chunks."""
+    import sounddevice as sd
+
     device_info = sd.query_devices(device, "input")
     native_sr = int(device_info["default_samplerate"])
 
@@ -316,6 +317,8 @@ def main():
     args = parser.parse_args()
 
     if args.list_devices:
+        import sounddevice as sd
+
         print(sd.query_devices())
         return
 
@@ -343,6 +346,8 @@ def main():
             print(text, end="", flush=True)
         print()
         return
+
+    import sounddevice as sd
 
     device = parse_device(args.device)
     device_info = sd.query_devices(device, "input")
