@@ -63,6 +63,38 @@ def test_stream_decoder_silence_triggered_early_flush():
     assert len(decoder.buf) == 0
 
 
+def test_stream_decoder_adaptive_noise_floor_flush_and_peek_preview():
+    vocab = Vocab(["A"])
+    stub = _ConstantLetterModel(len(vocab))
+    decoder = StreamDecoder(
+        stub, vocab, "cpu", MODEL_SAMPLE_RATE,
+        window_seconds=8.0, stride_seconds=4.0,
+        silence_flush_seconds=0.5, adaptive_silence_margin_db=6.0,
+    )
+    rng = np.random.default_rng(42)
+
+    # Calibrate on noisy HF band static around -22 dB (far louder than fixed -45 dB).
+    noise_chunk = (0.08 * rng.normal(size=int(0.5 * MODEL_SAMPLE_RATE))).astype(np.float32)
+    assert decoder.feed(noise_chunk) == ""
+    assert decoder.noise_floor_db is not None
+
+    # Active CW tone burst (+16 dB above noise floor).
+    t = np.arange(MODEL_SAMPLE_RATE) / MODEL_SAMPLE_RATE
+    signal_chunk = (0.5 * np.sin(2 * np.pi * 700.0 * t)).astype(np.float32)
+    assert decoder.feed(signal_chunk) == ""
+
+    # Side-effect-free peek_preview returns tentative text without consuming buf.
+    buf_len_before = len(decoder.buf)
+    assert decoder.peek_preview() == "A"
+    assert len(decoder.buf) == buf_len_before
+
+    # Returning to band noise for 0.6s triggers adaptive flush even at -22 dB!
+    trailing_noise = (0.08 * rng.normal(size=int(0.6 * MODEL_SAMPLE_RATE))).astype(np.float32)
+    flushed = decoder.feed(trailing_noise)
+    assert flushed == "A"
+    assert len(decoder.buf) == 0
+
+
 def test_iter_audio_file_stream_resamples_44100_wav(tmp_path):
     vocab = Vocab(["A"])
     stub = _ConstantLetterModel(len(vocab))
@@ -74,8 +106,14 @@ def test_iter_audio_file_stream_resamples_44100_wav(tmp_path):
     wav_path = tmp_path / "sample_44k.wav"
     sf.write(wav_path, audio, sr)
 
-    chunks = list(iter_audio_file_stream(wav_path, decoder, chunk_seconds=0.5, realtime=False))
+    previews = []
+    chunks = list(iter_audio_file_stream(
+        wav_path, decoder, chunk_seconds=0.5, realtime=False,
+        on_preview=previews.append, preview_interval_seconds=0.5,
+    ))
     assert "".join(chunks) != ""
+    assert any(p == "A" for p in previews)
+    assert previews[-1] == ""  # cleared on flush
     assert decoder.last_tone_hz is not None
     assert abs(decoder.last_tone_hz - 700.0) <= 35.0
 

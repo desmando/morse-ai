@@ -13,5 +13,7 @@ Real-time CW decode, operating session controller, and live TUI console.
   `.pt` checkpoints with embedded vocabularies.
 - **`cat_keyer.py`**: Thread-safe RTS/DTR CW keying and Icom CI-V frequency
   polling with configurable `log_fn` for dry-run logging inside the TUI.
+- **`rig_control.py`**: Minimal Hamlib `rigctld` TCP client for rig-agnostic
+  frequency/mode polling (`--rigctld 127.0.0.1:4532`).
 - **`fcc_uls.py`** (`morse-fcc-sync`): Downloads and indexes active US amateur
   callsigns from the FCC ULS bulk archive.

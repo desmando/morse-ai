@@ -34,6 +34,7 @@ from inference.realtime_decode import (
     load_model,
     parse_device,
 )
+from inference.rig_control import RigctldClient, parse_host_port
 from inference.session import OperatingSession, StationConfig, VALID_MODES, load_station_config_toml
 from paths import DATA_ROOT
 
@@ -116,13 +117,15 @@ class OperatingConsole:
 
     def __init__(self, session: OperatingSession, device_name: str,
                  serial_port: str | None, serial_settings: dict | None,
-                 keyer: CatKeyer | None, fake_decode: bool = False):
+                 keyer: CatKeyer | None, fake_decode: bool = False,
+                 live_preview: bool = False):
         self.session = session
         self.device_name = device_name
         self.serial_port = serial_port
         self.serial_settings = serial_settings
         self.keyer = keyer
         self.fake_decode = fake_decode
+        self.live_preview = live_preview
 
         self._transcript_lines: deque[str] = deque(maxlen=MAX_TRANSCRIPT_LINES)
         self._last_autofilled: str = ""
@@ -145,12 +148,15 @@ class OperatingConsole:
                  f"Type /help for commands | Ctrl+Q to quit "
         )
         self.status_bar = Label(text=session.status_line())
+        self.preview_bar = Label(text=" Live preview: ") if live_preview else None
         self.suggestion_bar = Label(text=" Suggestion: (waiting for decoded audio) ")
         self.macro_bar = Label(
             text=" Macros: F1=CQ  F2=Exch  F3=AGN  F4=73 | F5/F6=WPM -/+ | Ctrl+R=Apply  Ctrl+L=Log  Ctrl+X=Clear "
         )
 
         panes = [self.header, self.status_bar, Frame(self.transcript_area, title="Decoded (Tab to focus/scroll)")]
+        if self.preview_bar is not None:
+            panes.append(self.preview_bar)
         if self.inject_area is not None:
             panes.append(Frame(self.inject_area, title="Inject pretend decoded text (Enter to feed in)"))
         panes.append(self.suggestion_bar)
@@ -247,6 +253,16 @@ class OperatingConsole:
 
     def append_line(self, line: str) -> None:
         self.append_lines([line])
+
+    def set_preview(self, text: str) -> None:
+        if self.preview_bar is None:
+            return
+
+        def _update():
+            self.preview_bar.text = f" Live preview: {text} "
+            self.app.invalidate()
+
+        self._call_on_ui(_update)
 
     def handle_decoded_text(self, text: str, tone_hz: float | None = None,
                             rms_db: float | None = None) -> None:
@@ -370,6 +386,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--key-line", default="rts", choices=["rts", "dtr"], help="serial CW keying line")
     parser.add_argument("--civ-address", default="0x94", help="Icom CI-V address (IC-7300 default: 0x94)")
     parser.add_argument("--no-civ", action="store_true", help="disable Icom CI-V frequency polling")
+    parser.add_argument("--rigctld", default=None, metavar="HOST[:PORT]",
+                        help="Hamlib rigctld address (e.g. 127.0.0.1:4532) for rig-agnostic frequency polling")
     parser.add_argument("--cat-dry-run", action="store_true",
                         help="log key-down/up transitions to the transcript without opening the serial port")
     parser.add_argument("--mode", default="field-day", choices=list(VALID_MODES))
@@ -390,7 +408,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--silence-flush", type=float, default=0.0,
                         help="flush buffered audio early after this many seconds of silence (0 = disabled)")
     parser.add_argument("--silence-threshold-db", type=float, default=-45.0,
-                        help="RMS threshold in dBFS below which audio counts as silence for --silence-flush")
+                        help="fixed RMS threshold in dBFS for --silence-flush (ignored if --silence-margin-db is set)")
+    parser.add_argument("--silence-margin-db", type=float, default=None,
+                        help="adaptive noise-floor margin in dB for --silence-flush (e.g. 6.0 for noisy HF bands)")
+    parser.add_argument("--live-preview", action="store_true",
+                        help="show fast uncommitted decode preview of the trailing audio buffer in the TUI")
     parser.add_argument("--lm", default=None, metavar="PATH",
                         help="path to ham_char_lm.json for CTC beam search + LM decoding")
     parser.add_argument("--lm-weight", type=float, default=0.3)
@@ -497,7 +519,12 @@ def main():
         civ_enabled=not args.no_civ,
         macros=args.macros,
     )
-    session = OperatingSession(config, active_callsigns=active_callsigns)
+    freq_reader = None
+    if args.rigctld:
+        rig_host, rig_port = parse_host_port(args.rigctld)
+        freq_reader = RigctldClient(host=rig_host, port=rig_port)
+
+    session = OperatingSession(config, active_callsigns=active_callsigns, freq_reader=freq_reader)
 
     console = OperatingConsole(
         session=session,
@@ -506,6 +533,7 @@ def main():
         serial_settings=serial_settings,
         keyer=None,
         fake_decode=args.fake_decode,
+        live_preview=args.live_preview,
     )
 
     keyer = None
@@ -530,11 +558,13 @@ def main():
             lm=lm, lm_weight=args.lm_weight, beam_width=args.beam_width,
             silence_flush_seconds=args.silence_flush,
             silence_threshold_db=args.silence_threshold_db,
+            adaptive_silence_margin_db=args.silence_margin_db,
         )
+        on_preview = console.set_preview if args.live_preview else None
         try:
             stream = (
-                iter_audio_file_stream(args.audio_file, decoder, realtime=args.realtime_replay)
-                if args.audio_file else iter_decoded_stream(device, decoder)
+                iter_audio_file_stream(args.audio_file, decoder, realtime=args.realtime_replay, on_preview=on_preview)
+                if args.audio_file else iter_decoded_stream(device, decoder, on_preview=on_preview)
             )
             for text in stream:
                 if text:

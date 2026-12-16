@@ -108,12 +108,13 @@ class OperatingSession:
     """Thread-safe controller for live CW decoding, responses, macros, commands, and logging."""
 
     def __init__(self, config: StationConfig, active_callsigns: set[str] | None = None,
-                 worked_calls: dict[str, set[str]] | None = None):
+                 worked_calls: dict[str, set[str]] | None = None, freq_reader=None):
         self.config = config
         self.active_callsigns: set[str] = active_callsigns if active_callsigns is not None else set()
         self.worked_calls: dict[str, set[str]] = (
             worked_calls if worked_calls is not None else load_worked_calls(config.adif_log)
         )
+        self.freq_reader = freq_reader
         self.qso = QsoState()
         self.current_wpm: float = config.tx_wpm
         self.manual_band: str | None = config.band.lower() if config.band else None
@@ -123,7 +124,7 @@ class OperatingSession:
         self.last_suggestion: str = ""
         self.qso_count: int = count_qsos(config.adif_log)
         self.is_transmitting: bool = False
-        self._civ_available: bool = config.civ_enabled
+        self._civ_available: bool = config.civ_enabled or (freq_reader is not None)
         self._lock = threading.RLock()
 
     def log_conversation(self, direction: str, text: str) -> None:
@@ -212,19 +213,24 @@ class OperatingSession:
             return ""
 
     def _poll_frequency_safe(self, keyer, *, warn_on_disable: bool = True) -> tuple[int | None, list[str]]:
-        """Query radio frequency over CI-V if enabled and idle; auto-pause on failure."""
+        """Query radio frequency via rigctld (if configured) or Icom CI-V; auto-pause on failure."""
         notes: list[str] = []
-        if keyer is None or not self._civ_available or self.is_transmitting:
+        reader = self.freq_reader or keyer
+        if reader is None or not self._civ_available:
+            return None, notes
+        # Avoid polling CI-V over the shared serial port while keying CW.
+        if self.freq_reader is None and self.is_transmitting:
             return None, notes
         try:
-            freq_hz = keyer.read_frequency()
+            freq_hz = reader.read_frequency()
             self.last_freq_hz = freq_hz
             return freq_hz, notes
         except Exception as exc:
             self._civ_available = False
             if warn_on_disable:
+                backend = "rigctld" if self.freq_reader is not None else "CI-V"
                 notes.append(
-                    f"[CI-V frequency poll failed ({exc}) - pausing auto-poll; "
+                    f"[{backend} frequency poll failed ({exc}) - pausing auto-poll; "
                     f"use /band <band> for manual band or /civ to retry]"
                 )
             return None, notes
@@ -263,7 +269,7 @@ class OperatingSession:
                     )
 
             band = self.manual_band
-            if band is None and their_call and keyer is not None:
+            if band is None and their_call and (self.freq_reader is not None or keyer is not None):
                 freq_hz, poll_notes = self._poll_frequency_safe(keyer)
                 messages.extend(poll_notes)
                 if freq_hz is not None:
@@ -448,12 +454,13 @@ class OperatingSession:
             if cmd == "/log":
                 return self.log_current_qso(keyer=keyer)
 
-            if cmd == "/civ":
+            if cmd in ("/civ", "/rig"):
                 self._civ_available = True
                 freq_hz, notes = self._poll_frequency_safe(keyer)
                 if freq_hz is not None:
-                    return notes + [f"[CI-V OK: {freq_hz / 1e6:.4f} MHz]"]
-                return notes or ["[CI-V enabled]"]
+                    backend = "rigctld" if self.freq_reader is not None else "CI-V"
+                    return notes + [f"[{backend} OK: {freq_hz / 1e6:.4f} MHz]"]
+                return notes or ["[frequency polling enabled]"]
 
             if cmd == "/stats":
                 band_counts = ", ".join(

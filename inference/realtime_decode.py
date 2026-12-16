@@ -4,6 +4,7 @@ recorded audio file, run it through a .onnx or .pt model, and yield decoded text
 ONNX inference runs on CPU via onnxruntime without requiring PyTorch.
 """
 import argparse
+from collections.abc import Callable
 import json
 import math
 import queue
@@ -86,16 +87,17 @@ class StreamDecoder:
     """Live, feed-incrementally counterpart to model.ctc.decode_stream.
 
     Uses overlapping windows with core-region trimming so characters straddling
-    window boundaries aren't corrupted. Tracks `last_tone_hz` and `last_rms_db`
-    for live UI diagnostics, and optionally supports silence-triggered early
-    flushing (`silence_flush_seconds > 0`) to cut turnaround latency on short
-    transmissions.
+    window boundaries aren't corrupted. Tracks `last_tone_hz`, `last_rms_db`,
+    and `noise_floor_db` for live diagnostics, supports optional fixed or
+    adaptive silence-triggered early flushing, and offers a side-effect-free
+    `peek_preview()` for tentative live UI display.
     """
 
     def __init__(self, model, vocab: Vocab, torch_device: str, sr: int,
                  window_seconds: float = 8.0, stride_seconds: float = 4.0,
                  lm=None, lm_weight: float = 0.3, beam_width: int = 20, top_k: int = 15,
-                 silence_flush_seconds: float = 0.0, silence_threshold_db: float = -45.0):
+                 silence_flush_seconds: float = 0.0, silence_threshold_db: float = -45.0,
+                 adaptive_silence_margin_db: float | None = None):
         self.model = model
         self.vocab = vocab
         self.torch_device = torch_device
@@ -110,6 +112,7 @@ class StreamDecoder:
         self.top_k = top_k
         self.silence_flush_samples = int(max(0.0, silence_flush_seconds) * sr)
         self.silence_threshold_db = silence_threshold_db
+        self.adaptive_silence_margin_db = adaptive_silence_margin_db
         self._min_flush_samples = int(0.5 * sr)
         self._has_signal_in_buf = False
         self._trailing_silence_samples = 0
@@ -118,6 +121,20 @@ class StreamDecoder:
         self.is_first = True
         self.last_tone_hz: float | None = None
         self.last_rms_db: float | None = None
+        self.noise_floor_db: float | None = None
+
+    def _effective_silence_threshold(self, chunk_db: float) -> float:
+        if self.adaptive_silence_margin_db is None:
+            return self.silence_threshold_db
+        if self.noise_floor_db is None:
+            self.noise_floor_db = chunk_db
+        elif chunk_db < self.noise_floor_db:
+            # Drop quickly during quiet pauses to track the true noise floor.
+            self.noise_floor_db = 0.5 * self.noise_floor_db + 0.5 * chunk_db
+        else:
+            # Drift upward slowly so sustained band noise adjusts without CW bursts raising it.
+            self.noise_floor_db = 0.98 * self.noise_floor_db + 0.02 * chunk_db
+        return self.noise_floor_db + self.adaptive_silence_margin_db
 
     def feed(self, chunk: np.ndarray) -> str:
         chunk = np.asarray(chunk, dtype=np.float32)
@@ -126,7 +143,8 @@ class StreamDecoder:
 
         chunk_db = rms_dbfs(chunk)
         self.last_rms_db = chunk_db
-        if chunk_db >= self.silence_threshold_db:
+        threshold_db = self._effective_silence_threshold(chunk_db)
+        if chunk_db >= threshold_db:
             self._has_signal_in_buf = True
             self._trailing_silence_samples = 0
         elif self._has_signal_in_buf:
@@ -167,6 +185,21 @@ class StreamDecoder:
 
         return "".join(pieces)
 
+    def peek_preview(self) -> str:
+        """Side-effect-free fast greedy preview of uncommitted audio in `self.buf`."""
+        if len(self.buf) < self._min_flush_samples:
+            return ""
+        window_abs_start = self.stream_pos_samples / self.sr
+        core_start = 0.0 if self.is_first else window_abs_start + self.guard_seconds
+        core_end = window_abs_start + len(self.buf) / self.sr
+        text, tone_hz = decode_window_core(
+            self.buf, window_abs_start, core_start, core_end,
+            self.model, self.vocab, self.torch_device, self.sr,
+            lm=None, return_tone_freq=True,
+        )
+        self.last_tone_hz = tone_hz
+        return text
+
     def flush(self) -> str:
         self._has_signal_in_buf = False
         self._trailing_silence_samples = 0
@@ -187,7 +220,9 @@ class StreamDecoder:
         return text
 
 
-def iter_decoded_stream(device, decoder: StreamDecoder):
+def iter_decoded_stream(device, decoder: StreamDecoder,
+                        on_preview: Callable[[str], None] | None = None,
+                        preview_interval_seconds: float = 1.0):
     """Capture audio from `device` and yield newly decoded text chunks."""
     device_info = sd.query_devices(device, "input")
     native_sr = int(device_info["default_samplerate"])
@@ -199,17 +234,26 @@ def iter_decoded_stream(device, decoder: StreamDecoder):
             print(f"[audio status: {status}]", file=sys.stderr)
         audio_q.put(indata[:, 0].copy())
 
+    last_preview_t = time.monotonic()
     with sd.InputStream(device=device, channels=1, samplerate=native_sr,
                          dtype="float32", callback=callback):
         while True:
             chunk = resample_to_model_rate(audio_q.get(), native_sr)
             text = decoder.feed(chunk)
             if text:
+                if on_preview is not None:
+                    on_preview("")
+                    last_preview_t = time.monotonic()
                 yield text
+            elif on_preview is not None and (time.monotonic() - last_preview_t) >= preview_interval_seconds:
+                on_preview(decoder.peek_preview())
+                last_preview_t = time.monotonic()
 
 
 def iter_audio_file_stream(audio_path: str | Path, decoder: StreamDecoder,
-                           chunk_seconds: float = 0.5, realtime: bool = False):
+                           chunk_seconds: float = 0.5, realtime: bool = False,
+                           on_preview: Callable[[str], None] | None = None,
+                           preview_interval_seconds: float = 1.0):
     """Replay a recorded audio file through `decoder`, yielding text chunks as they decode."""
     audio, native_sr = sf.read(str(audio_path), dtype="float32")
     if audio.ndim > 1:
@@ -217,15 +261,26 @@ def iter_audio_file_stream(audio_path: str | Path, decoder: StreamDecoder,
     audio = resample_to_model_rate(audio, native_sr)
 
     chunk_samples = max(1, int(chunk_seconds * MODEL_SAMPLE_RATE))
+    since_preview = 0.0
     for start in range(0, len(audio), chunk_samples):
         chunk = audio[start: start + chunk_samples]
+        dt = len(chunk) / MODEL_SAMPLE_RATE
         if realtime:
-            time.sleep(len(chunk) / MODEL_SAMPLE_RATE)
+            time.sleep(dt)
         text = decoder.feed(chunk)
+        since_preview += dt
         if text:
+            if on_preview is not None:
+                on_preview("")
+            since_preview = 0.0
             yield text
+        elif on_preview is not None and since_preview >= preview_interval_seconds:
+            on_preview(decoder.peek_preview())
+            since_preview = 0.0
 
     tail = decoder.flush()
+    if on_preview is not None:
+        on_preview("")
     if tail:
         yield tail
 
@@ -249,7 +304,9 @@ def main():
     parser.add_argument("--silence-flush", type=float, default=0.0,
                         help="flush buffered audio early after this many seconds of silence (0 = disabled)")
     parser.add_argument("--silence-threshold-db", type=float, default=-45.0,
-                        help="RMS threshold in dBFS below which audio counts as silence for --silence-flush")
+                        help="fixed RMS threshold in dBFS for --silence-flush (ignored if --silence-margin-db is set)")
+    parser.add_argument("--silence-margin-db", type=float, default=None,
+                        help="adaptive noise-floor margin in dB for --silence-flush (e.g. 6.0 for noisy HF bands)")
     parser.add_argument("--torch-device", default="cpu", choices=["cpu", "cuda"])
     parser.add_argument("--lm", default=None, metavar="PATH",
                         help="path to ham_char_lm.json to enable beam search + LM decoding")
@@ -277,6 +334,7 @@ def main():
         lm=lm, lm_weight=args.lm_weight, beam_width=args.beam_width,
         silence_flush_seconds=args.silence_flush,
         silence_threshold_db=args.silence_threshold_db,
+        adaptive_silence_margin_db=args.silence_margin_db,
     )
 
     if args.audio_file:

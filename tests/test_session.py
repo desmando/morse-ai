@@ -197,3 +197,15 @@ def test_list_flags_skip_required_station_args():
     args = parse_args_with_config(["--list-devices", "--list-ports"])
     assert args.list_devices is True
     assert args.list_ports is True
+
+
+def test_console_live_preview_bar(tmp_path):
+    cfg = _make_config(tmp_path, mode="ragchew")
+    session = OperatingSession(cfg)
+    console = OperatingConsole(
+        session=session, device_name="FAKE", serial_port=None,
+        serial_settings=None, keyer=None, fake_decode=True, live_preview=True,
+    )
+    assert console.preview_bar is not None
+    console.set_preview("CQ FD DE K5X")
+    assert "CQ FD DE K5X" in console.preview_bar.text

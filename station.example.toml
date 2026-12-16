@@ -25,9 +25,12 @@ beam_width = 20
 key_line = "rts"                       # "rts" or "dtr"
 civ_address = "0x94"                   # Icom IC-7300 default
 # no_civ = true                        # uncomment for non-Icom rigs
+# rigctld = "127.0.0.1:4532"           # optional Hamlib rigctld for any radio brand
 tx_wpm = 20.0
 tx_jitter = 0.08
 # silence_flush = 1.2                  # optional early flush after 1.2s of silence
+# silence_margin_db = 6.0              # adaptive noise-floor margin (for noisy HF bands)
+# live_preview = true                  # show uncommitted trailing audio preview in TUI
 
 [macros]
 # Placeholders: {my_call}, {my_class}, {my_section}, {my_name}, {my_qth}, {my_rst}, {their_call}, {their_exchange}

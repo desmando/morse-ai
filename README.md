@@ -127,8 +127,10 @@ morse-ai --fake-decode --mode contact \
 - **Edit protection**: incoming decodes never overwrite a response you have
   started editing; new suggestions appear in the hint bar and can be pulled in
   with `Ctrl+R`.
-- **Low-latency silence flush**: pass `--silence-flush 1.2` (optional) to flush
-  buffered audio early after 1.2s of silence instead of waiting for a full 8s window.
+- **Low-latency silence flush & live preview**: pass `--silence-flush 1.2`
+  (optionally with `--silence-margin-db 6.0` for adaptive noise-floor tracking
+  on noisy HF bands) to flush buffered audio early on pauses, and `--live-preview`
+  to show a tentative preview of the trailing buffer between commits.
 - **Hotkeys**:
   - `F1` / `F2` / `F3` / `F4` — fill response with CQ / Exchange / AGN? / 73 macro (customizable under `[macros]` in `station.toml`)
   - `F5` / `F6` — step TX speed down / up by `--tx-wpm-step`
@@ -149,14 +151,17 @@ morse-ai --fake-decode --mode contact \
   - `/civ` — re-enable / retry CI-V frequency polling
   - `/help` — show commands and hotkeys
 
-## CI-V frequency polling & non-Icom radios
+## Frequency polling (Icom CI-V & Hamlib `rigctld`)
 
-After sign-off (or when checking duplicates), CI-V frequency polling reads the
-operating frequency on Icom radios (default address `0x94` for IC-7300). On
-non-Icom rigs, pass `--no-civ` (and optionally `--band 20m` or `/band 20m`).
-If CI-V times out, auto-polling pauses automatically so decoding isn't stalled,
-and QSOs still log cleanly to ADIF (with your manual band if set, or without
-frequency/band otherwise).
+After sign-off (or when checking duplicates), frequency polling reads the
+operating frequency via either:
+- **Hamlib `rigctld`** (any radio brand — Yaesu, Kenwood, Elecraft, Icom, Flex,
+  SDRs): pass `--rigctld 127.0.0.1:4532` (works even without a serial keyer).
+- **Icom CI-V** (default over the CAT serial port, address `0x94` for IC-7300).
+
+On rigs without either, pass `--no-civ` and optionally `--band 20m` (or `/band 20m`).
+If frequency polling times out, auto-polling pauses automatically so decoding isn't
+stalled, and QSOs still log cleanly to ADIF.
 
 ## Running tests
 
