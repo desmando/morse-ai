@@ -37,7 +37,6 @@ and reported, not guessed at.
 import argparse
 import re
 import shutil
-import sys
 from pathlib import Path
 
 from paths import DATA_ROOT

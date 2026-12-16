@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from inference.cat_keyer import CatKeyer, _bcd_le_to_freq
-from morse import MORSE_CODE, char_elements, jitter_duration, text_to_key_elements
+from morse import jitter_duration, text_to_key_elements
 
 
 def test_morse_timing_ratios():

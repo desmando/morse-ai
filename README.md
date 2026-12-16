@@ -39,10 +39,11 @@ pip install -e .
 pip install torch --index-url https://download.pytorch.org/whl/cpu   # or cu124 for NVIDIA GPU
 ```
 
-Installing with `pip install -e .` registers three CLI commands:
+Installing with `pip install -e .` registers four CLI commands:
 - `morse-ai` — full operating console (`inference/tui.py`)
 - `morse-decode` — standalone streaming CW decoder (`inference/realtime_decode.py`)
 - `morse-fcc-sync` — download/index the FCC active US callsign database (`inference/fcc_uls.py`)
+- `morse-log` — summarize ADIF logs and export ARRL Field Day Cabrillo 3.0 (`lm/adif_log.py`)
 
 ## Get the model
 
@@ -58,11 +59,13 @@ Logs and optional data default to `C:\morse-ai-data` on Windows or
 
 ## Station config file (recommended)
 
-Copy `station.example.toml` to `station.toml`, fill in your callsign/mode/rig
-settings once, and start with a single command:
+Generate a `station.toml` interactively with the setup wizard (or copy
+`station.example.toml`), then launch with a single command:
 
 ```bash
+morse-ai --init-config station.toml
 morse-ai --config station.toml
+
 # Override any field from the CLI:
 morse-ai --config station.toml --mode contact
 ```
@@ -163,9 +166,21 @@ On rigs without either, pass `--no-civ` and optionally `--band 20m` (or `/band 2
 If frequency polling times out, auto-polling pauses automatically so decoding isn't
 stalled, and QSOs still log cleanly to ADIF.
 
-## Running tests
+## Log summary & Cabrillo export
+
+```bash
+# Print QSO totals, unique callsigns, per-band breakdown, and duplicate count
+morse-log --adif /path/to/qso_log.adi --summary
+
+# Export an ARRL Field Day Cabrillo 3.0 log
+morse-log --adif /path/to/qso_log.adi --cabrillo field_day.cbr \
+    --my-call W1ABC --my-class 3A --my-section ENY
+```
+
+## Running tests & lint
 
 ```bash
 pip install -e ".[dev]"
+ruff check .
 pytest
 ```

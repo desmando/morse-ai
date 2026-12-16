@@ -21,12 +21,13 @@ dependencies = [
 [project.optional-dependencies]
 onnx = ["onnxruntime"]
 export = ["onnx", "onnxruntime"]
-dev = ["pytest"]
+dev = ["pytest", "ruff"]
 
 [project.scripts]
 morse-ai = "inference.tui:main"
 morse-decode = "inference.realtime_decode:main"
 morse-fcc-sync = "inference.fcc_uls:main"
+morse-log = "lm.adif_log:main"
 
 [tool.setuptools]
 py-modules = ["morse", "paths"]
@@ -36,3 +37,11 @@ include = ["dataprep*", "export*", "inference*", "lm*", "model*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+ignore = ["E501"]

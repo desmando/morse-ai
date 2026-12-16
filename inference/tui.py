@@ -35,7 +35,13 @@ from inference.realtime_decode import (
     parse_device,
 )
 from inference.rig_control import RigctldClient, parse_host_port
-from inference.session import OperatingSession, StationConfig, VALID_MODES, load_station_config_toml
+from inference.session import (
+    OperatingSession,
+    StationConfig,
+    VALID_MODES,
+    load_station_config_toml,
+    render_station_toml,
+)
 from paths import DATA_ROOT
 
 # 9600 8N1 - a conservative, widely-supported default for CAT serial links.
@@ -110,6 +116,83 @@ def list_serial_ports_text() -> str:
     if not ports:
         return "No serial ports found."
     return "\n".join(f"{p.device} - {p.description}" for p in ports)
+
+
+def run_init_config_wizard(out_path: str) -> None:
+    """Interactive terminal prompts to generate a ready-to-use station.toml."""
+    print(f"Creating station config at {out_path} (press Enter to accept defaults)\n")
+
+    def ask(prompt_text: str, default: str = "", required: bool = False) -> str:
+        suffix = f" [{default}]" if default else ""
+        while True:
+            val = input(f"{prompt_text}{suffix}: ").strip()
+            if val:
+                return val
+            if default or not required:
+                return default
+            print("  (required)")
+
+    values: dict = {}
+    values["my_call"] = ask("Your callsign", required=True).upper()
+
+    while True:
+        mode = ask("Operating mode (field-day / contact / ragchew)", "field-day").lower()
+        if mode in VALID_MODES:
+            values["mode"] = mode
+            break
+        print(f"  choose one of: {', '.join(VALID_MODES)}")
+
+    if mode == "field-day":
+        values["my_class"] = ask("Field Day class (e.g. 3A)", "1A").upper()
+        values["my_section"] = ask("ARRL/RAC section (e.g. ENY)", required=True).upper()
+    else:
+        values["my_name"] = ask("Your name (optional)")
+        values["my_qth"] = ask("Your QTH (optional)")
+        values["my_rst"] = ask("Default RST to send", "599")
+
+    values["checkpoint"] = ask("Path to .onnx or .pt model checkpoint (optional)")
+    values["lm"] = ask("Path to ham_char_lm.json (optional)")
+
+    print("\nAvailable audio devices:")
+    try:
+        for i, d in enumerate(sd.query_devices()):
+            if d["max_input_channels"] > 0:
+                print(f"  {i}: {d['name']}")
+    except Exception as exc:
+        print(f"  (could not list audio devices: {exc})")
+    values["device"] = ask("Audio input device name or index (leave blank to prompt at launch)")
+
+    print("\nAvailable serial ports:")
+    print("  " + list_serial_ports_text().replace("\n", "\n  "))
+    serial_port = ask("CAT serial port for CW keying (optional, e.g. COM5 or /dev/ttyUSB0)")
+    if serial_port:
+        values["serial_port"] = serial_port
+        key_line = ask("CW keying control line (rts / dtr)", "rts").lower()
+        values["key_line"] = key_line if key_line in ("rts", "dtr") else "rts"
+
+    freq_src = ask("Frequency polling (civ / rigctld / manual / none)", "civ").lower()
+    if freq_src == "rigctld":
+        values["rigctld"] = ask("Hamlib rigctld address", "127.0.0.1:4532")
+        values["no_civ"] = True
+    elif freq_src == "manual":
+        values["no_civ"] = True
+        values["band"] = ask("Default band (e.g. 20m)", "20m").lower()
+    elif freq_src == "none":
+        values["no_civ"] = True
+    else:
+        values["civ_address"] = ask("Icom CI-V address", "0x94")
+
+    wpm_raw = ask("Default transmit WPM", "20")
+    try:
+        values["tx_wpm"] = float(wpm_raw)
+    except ValueError:
+        values["tx_wpm"] = 20.0
+
+    from pathlib import Path
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_station_toml(values), encoding="utf-8")
+    print(f"\nWrote {target}\nRun with: morse-ai --config {target}")
 
 
 class OperatingConsole:
@@ -360,6 +443,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list-devices", action="store_true", help="list available audio devices and exit")
     parser.add_argument("--list-ports", action="store_true", help="list available serial ports and exit")
+    parser.add_argument("--init-config", nargs="?", const="station.toml", default=None, metavar="PATH",
+                        help="interactive wizard to create a station.toml config file and exit")
     parser.add_argument("--config", default=None,
                         help="optional TOML station config file (CLI flags override config values)")
     parser.add_argument("--checkpoint", default=None,
@@ -438,7 +523,7 @@ def parse_args_with_config(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     args.macros = macros
 
-    if args.list_devices or args.list_ports:
+    if args.list_devices or args.list_ports or args.init_config:
         return args
 
     if not args.my_call:
@@ -452,6 +537,10 @@ def parse_args_with_config(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main():
     args = parse_args_with_config()
+
+    if args.init_config:
+        run_init_config_wizard(args.init_config)
+        return
 
     if args.list_devices:
         print(sd.query_devices())

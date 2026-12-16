@@ -1,4 +1,5 @@
-"""ADIF 3.1.7 QSO record formatting, file logging, UDP broadcast, and parsing.
+"""ADIF 3.1.7 QSO record formatting, file logging, UDP broadcast, parsing,
+session summaries, and ARRL Field Day Cabrillo 3.0 export.
 
 Verified against the ADIF 3.1.7 specification (adif.org/317/ADIF_317.htm):
   - Case-insensitive <TAG:LENGTH>VALUE specifiers; header ends with <EOH>,
@@ -6,11 +7,19 @@ Verified against the ADIF 3.1.7 specification (adif.org/317/ADIF_317.htm):
   - CLASS, ARRL_SECT, SRX_STRING describe the contacted station;
     STATION_CALLSIGN, MY_ARRL_SECT, STX_STRING describe our station.
   - CONTEST_ID for ARRL Field Day is "ARRL-FIELD-DAY".
+
+Usage:
+  morse-log --adif /path/to/qso_log.adi --summary
+  morse-log --adif /path/to/qso_log.adi --cabrillo field_day.cbr --my-call W1ABC --my-class 3A --my-section ENY
 """
-import re
-import socket
+import argparse
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+import re
+import socket
+
+from paths import DATA_ROOT
 
 ADIF_VERSION = "3.1.7"
 
@@ -23,6 +32,13 @@ BAND_EDGES = [
     (18.068, 18.168, "17m"), (21.0, 21.45, "15m"), (24.89, 24.99, "12m"),
     (28.0, 29.7, "10m"), (50.0, 54.0, "6m"), (144.0, 148.0, "2m"),
 ]
+
+# Fallback nominal Cabrillo frequency (kHz) when only BAND is present in ADIF.
+_BAND_DEFAULT_KHZ = {
+    "160m": "1800", "80m": "3500", "60m": "5332", "40m": "7000",
+    "30m": "10100", "20m": "14000", "17m": "18068", "15m": "21000",
+    "12m": "24890", "10m": "28000", "6m": "50", "2m": "144",
+}
 
 
 def freq_to_band(freq_mhz: float) -> str:
@@ -45,7 +61,7 @@ def format_qso_record(my_call: str, their_call: str, freq_hz: float | None = Non
                       their_name: str | None = None, their_qth: str | None = None) -> str:
     """Return one ADIF QSO record (fields + <EOR>, newline-terminated).
 
-    `freq_hz` is optional so radios without CI-V polling (or receive-only
+    `freq_hz` is optional so radios without CI-V/rigctld polling (or receive-only
     sessions) still log cleanly, optionally with a manually supplied `band`.
     """
     when = when or datetime.now(timezone.utc)
@@ -176,3 +192,128 @@ def count_qsos(log_path) -> int:
     if not path.exists():
         return 0
     return len(parse_records(path.read_text(encoding="utf-8")))
+
+
+def summarize_records(records: list[dict]) -> dict:
+    """Compute QSO totals, per-band counts, unique callsigns, and duplicate count."""
+    by_band: Counter[str] = Counter()
+    seen_band_call: set[tuple[str, str]] = set()
+    unique_calls: set[str] = set()
+    duplicates = 0
+
+    for rec in records:
+        call = rec.get("CALL", "").upper()
+        band = rec.get("BAND", "unknown").lower() or "unknown"
+        by_band[band] += 1
+        if call:
+            unique_calls.add(call)
+            key = (band, call)
+            if band != "unknown" and key in seen_band_call:
+                duplicates += 1
+            seen_band_call.add(key)
+
+    return {
+        "total_qsos": len(records),
+        "unique_calls": len(unique_calls),
+        "duplicates": duplicates,
+        "by_band": dict(sorted(by_band.items())),
+    }
+
+
+def _cabrillo_freq(rec: dict) -> str:
+    if "FREQ" in rec:
+        try:
+            mhz = float(rec["FREQ"])
+            if mhz >= 50.0:
+                return str(int(mhz))
+            return str(int(round(mhz * 1000)))
+        except ValueError:
+            pass
+    band = rec.get("BAND", "").lower()
+    return _BAND_DEFAULT_KHZ.get(band, "14000")
+
+
+def export_field_day_cabrillo(records: list[dict], my_call: str, my_class: str,
+                              my_section: str, club: str = "") -> str:
+    """Format ADIF records into an ARRL Field Day Cabrillo 3.0 log string."""
+    my_call = my_call.upper()
+    my_class = my_class.upper()
+    my_section = my_section.upper()
+
+    lines = [
+        "START-OF-LOG: 3.0",
+        "CONTEST: ARRL-FIELD-DAY",
+        f"CALLSIGN: {my_call}",
+        "CATEGORY-OPERATOR: SINGLE-OP",
+        "CATEGORY-MODE: CW",
+        f"LOCATION: {my_section}",
+        "CREATED-BY: morse-ai",
+    ]
+    if club:
+        lines.append(f"CLUB: {club}")
+
+    for rec in records:
+        call = rec.get("CALL", "").upper()
+        if not call:
+            continue
+        freq = _cabrillo_freq(rec)
+        mode = "CW" if rec.get("MODE", "CW").upper() == "CW" else rec.get("MODE", "CW").upper()
+        raw_date = rec.get("QSO_DATE", "19700101")
+        date_str = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}" if len(raw_date) == 8 else raw_date
+        time_str = rec.get("TIME_ON", "0000")[:4].ljust(4, "0")
+        sent_call = rec.get("STATION_CALLSIGN", my_call).upper()
+        sent_exch = rec.get("STX_STRING", f"{my_class} {my_section}").upper()
+        rcvd_exch = rec.get("SRX_STRING") or f"{rec.get('CLASS', '')} {rec.get('ARRL_SECT', '')}".strip()
+        rcvd_exch = rcvd_exch.upper() or "-- --"
+        lines.append(
+            f"QSO: {freq:>5} {mode:<2} {date_str} {time_str} "
+            f"{sent_call:<13} {sent_exch:<10} {call:<13} {rcvd_exch}"
+        )
+
+    lines.append("END-OF-LOG:")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Inspect ADIF logs and export ARRL Field Day Cabrillo 3.0.")
+    parser.add_argument("--adif", default=str(DATA_ROOT / "logs" / "qso_log.adi"), help="input ADIF log path")
+    parser.add_argument("--summary", action="store_true", help="print QSO and band summary")
+    parser.add_argument("--cabrillo", default=None, metavar="OUT_PATH",
+                        help="write an ARRL Field Day Cabrillo 3.0 log to this file")
+    parser.add_argument("--my-call", default=None, help="station callsign for Cabrillo header")
+    parser.add_argument("--my-class", default=None, help="Field Day class for Cabrillo header (e.g. 3A)")
+    parser.add_argument("--my-section", default=None, help="ARRL/RAC section for Cabrillo header (e.g. ENY)")
+    parser.add_argument("--club", default="", help="optional club name for Cabrillo header")
+    args = parser.parse_args()
+
+    adif_path = Path(args.adif)
+    if not adif_path.exists():
+        parser.error(f"ADIF log not found: {adif_path}")
+
+    records = parse_records(adif_path.read_text(encoding="utf-8"))
+    if args.summary or not args.cabrillo:
+        stats = summarize_records(records)
+        print(f"ADIF log: {adif_path}")
+        print(f"  Total QSOs:   {stats['total_qsos']}")
+        print(f"  Unique calls: {stats['unique_calls']}")
+        print(f"  Duplicates:   {stats['duplicates']}")
+        if stats["by_band"]:
+            print("  By band:")
+            for band, count in stats["by_band"].items():
+                print(f"    {band:<8} {count}")
+
+    if args.cabrillo:
+        if not (args.my_call and args.my_class and args.my_section):
+            parser.error("--my-call, --my-class, and --my-section are required with --cabrillo")
+        cbr_text = export_field_day_cabrillo(
+            records, my_call=args.my_call, my_class=args.my_class,
+            my_section=args.my_section, club=args.club,
+        )
+        out_path = Path(args.cabrillo)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(cbr_text, encoding="utf-8")
+        print(f"Wrote Cabrillo log ({len(records)} QSOs) to {out_path}")
+
+
+if __name__ == "__main__":
+    main()

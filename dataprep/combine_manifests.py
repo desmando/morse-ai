@@ -15,8 +15,6 @@ Usage:
 """
 import argparse
 import csv
-import sys
-from pathlib import Path
 
 from paths import DATA_ROOT
 

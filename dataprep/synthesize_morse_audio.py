@@ -19,7 +19,6 @@ Usage:
 import argparse
 import csv
 import random
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -155,7 +154,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     Path(args.manifest_out).parent.mkdir(parents=True, exist_ok=True)
 
-    lines = [l.strip() for l in Path(args.text_file).read_text(encoding="utf-8").splitlines() if l.strip()]
+    lines = [line.strip() for line in Path(args.text_file).read_text(encoding="utf-8").splitlines() if line.strip()]
     if args.max_lines:
         lines = lines[: args.max_lines]
 

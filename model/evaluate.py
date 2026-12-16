@@ -51,7 +51,7 @@ def main():
     total_cer, total_wer, n = 0.0, 0.0, 0
     examples = []
     with torch.no_grad():
-        for features, targets, input_lengths, target_lengths in loader:
+        for features, targets, _input_lengths, target_lengths in loader:
             log_probs = model(features.to(device))
             preds = ctc_greedy_decode(log_probs.cpu(), vocab)
 

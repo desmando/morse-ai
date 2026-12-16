@@ -1,6 +1,15 @@
 from datetime import datetime, timezone
 
-from lm.adif_log import append_qso, format_qso_record, freq_to_band, load_worked_calls, parse_records
+from lm.adif_log import (
+    append_qso,
+    count_qsos,
+    export_field_day_cabrillo,
+    format_qso_record,
+    freq_to_band,
+    load_worked_calls,
+    parse_records,
+    summarize_records,
+)
 
 
 def test_freq_to_band():
@@ -68,3 +77,40 @@ def test_append_and_load_worked_calls(tmp_path):
 
     worked = load_worked_calls(log_file)
     assert worked == {"20m": {"K5XYZ"}, "40m": {"VE3ABC"}}
+    assert count_qsos(log_file) == 3
+
+
+def test_summarize_records_and_cabrillo_export(tmp_path):
+    when = datetime(2026, 6, 27, 19, 15, 0, tzinfo=timezone.utc)
+    log_file = tmp_path / "fd.adi"
+    append_qso(
+        log_file, my_call="W1ABC", their_call="K5XYZ", freq_hz=14_035_000, when=when,
+        my_class="3A", my_section="ENY", their_exchange=("2A", "WCF"),
+    )
+    append_qso(
+        log_file, my_call="W1ABC", their_call="K5XYZ", freq_hz=14_040_000, when=when,
+        my_class="3A", my_section="ENY", their_exchange=("2A", "WCF"),
+    )
+    append_qso(
+        log_file, my_call="W1ABC", their_call="VE3ABC", freq_hz=None, band="40m", when=when,
+        my_class="3A", my_section="ENY", their_exchange=("1D", "ONS"),
+    )
+
+    records = parse_records(log_file.read_text(encoding="utf-8"))
+    stats = summarize_records(records)
+    assert stats == {
+        "total_qsos": 3,
+        "unique_calls": 2,
+        "duplicates": 1,
+        "by_band": {"20m": 2, "40m": 1},
+    }
+
+    cbr = export_field_day_cabrillo(records, my_call="W1ABC", my_class="3A", my_section="ENY", club="Test Club")
+    assert "START-OF-LOG: 3.0" in cbr
+    assert "CONTEST: ARRL-FIELD-DAY" in cbr
+    assert "CLUB: Test Club" in cbr
+    assert "QSO: 14035 CW 2026-06-27 1915 W1ABC" in cbr
+    assert "2A WCF" in cbr
+    assert "QSO:  7000 CW 2026-06-27 1915 W1ABC" in cbr
+    assert "1D ONS" in cbr
+    assert cbr.strip().endswith("END-OF-LOG:")

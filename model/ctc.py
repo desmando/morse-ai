@@ -53,10 +53,6 @@ def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
         lp_t = lp[t]
         new_beams: dict[str, list[float]] = {}
 
-        def _ensure(prefix: str):
-            if prefix not in new_beams:
-                new_beams[prefix] = [neg_inf, neg_inf]
-
         k = min(top_k, V - 1)
         top_chars = np.argpartition(lp_t[1:], -k)[-k:] + 1  # +1: skip blank at 0
 
@@ -65,8 +61,8 @@ def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
             last = prefix[-1] if prefix else None
 
             # Blank extension keeps the prefix unchanged.
-            _ensure(prefix)
-            new_beams[prefix][0] = _log_sum_exp(new_beams[prefix][0], log_P + float(lp_t[0]))
+            cur_entry = new_beams.setdefault(prefix, [neg_inf, neg_inf])
+            cur_entry[0] = _log_sum_exp(cur_entry[0], log_P + float(lp_t[0]))
 
             for c in top_chars:
                 char = vocab.idx_to_char.get(int(c))
@@ -77,16 +73,15 @@ def ctc_beam_decode(log_probs, vocab: Vocab, lm=None,
 
                 if char == last:
                     # Non-blank path stays on current prefix (CTC repeat collapse).
-                    _ensure(prefix)
-                    new_beams[prefix][1] = _log_sum_exp(new_beams[prefix][1], log_Pnb + lp_char)
+                    cur_entry[1] = _log_sum_exp(cur_entry[1], log_Pnb + lp_char)
                     # Blank path separates a repeated character and extends prefix.
                     ext = prefix + char
-                    _ensure(ext)
-                    new_beams[ext][1] = _log_sum_exp(new_beams[ext][1], log_Pb + lp_char + lm_score)
+                    ext_entry = new_beams.setdefault(ext, [neg_inf, neg_inf])
+                    ext_entry[1] = _log_sum_exp(ext_entry[1], log_Pb + lp_char + lm_score)
                 else:
                     ext = prefix + char
-                    _ensure(ext)
-                    new_beams[ext][1] = _log_sum_exp(new_beams[ext][1], log_P + lp_char + lm_score)
+                    ext_entry = new_beams.setdefault(ext, [neg_inf, neg_inf])
+                    ext_entry[1] = _log_sum_exp(ext_entry[1], log_P + lp_char + lm_score)
 
         beams = dict(sorted(
             new_beams.items(),

@@ -77,7 +77,7 @@ class MorseClipDataset(Dataset):
 
 
 def collate_batch(batch):
-    features, targets = zip(*batch)
+    features, targets = zip(*batch, strict=True)
     input_lengths = torch.tensor([f.shape[0] for f in features], dtype=torch.long)
     target_lengths = torch.tensor([len(t) for t in targets], dtype=torch.long)
 

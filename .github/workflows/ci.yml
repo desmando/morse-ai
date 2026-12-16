@@ -31,5 +31,8 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -e ".[dev,export]"
 
+      - name: Lint with ruff
+        run: ruff check .
+
       - name: Run pytest
         run: pytest -v

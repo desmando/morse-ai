@@ -1,6 +1,6 @@
 import json
 
-from inference.session import OperatingSession, StationConfig, load_station_config_toml
+from inference.session import OperatingSession, StationConfig, load_station_config_toml, render_station_toml
 from inference.tui import OperatingConsole, parse_args_with_config
 from lm.adif_log import parse_records
 
@@ -209,3 +209,29 @@ def test_console_live_preview_bar(tmp_path):
     assert console.preview_bar is not None
     console.set_preview("CQ FD DE K5X")
     assert "CQ FD DE K5X" in console.preview_bar.text
+
+
+def test_render_station_toml_roundtrip_with_windows_paths(tmp_path):
+    rendered = render_station_toml({
+        "my_call": "W1ABC",
+        "mode": "field-day",
+        "my_class": "3A",
+        "my_section": "ENY",
+        "checkpoint": r"C:\morse-ai-data\models\cw.onnx",
+        "rigctld": "127.0.0.1:4532",
+        "no_civ": True,
+        "tx_wpm": 22.0,
+        "macros": {"f1": "CQ FD DE {my_call} K"},
+    })
+    cfg_path = tmp_path / "generated.toml"
+    cfg_path.write_text(rendered, encoding="utf-8")
+
+    loaded = load_station_config_toml(cfg_path)
+    assert loaded["my_call"] == "W1ABC"
+    assert loaded["checkpoint"] == r"C:\morse-ai-data\models\cw.onnx"
+    assert loaded["no_civ"] is True
+    assert loaded["tx_wpm"] == 22.0
+    assert loaded["macros"] == {"f1": "CQ FD DE {my_call} K"}
+
+    args = parse_args_with_config(["--init-config", str(cfg_path)])
+    assert args.init_config == str(cfg_path)
